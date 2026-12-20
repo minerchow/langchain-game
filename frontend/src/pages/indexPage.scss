@@ -1,0 +1,83 @@
+// 前台首页补充样式：只放内联样式不便实现的交互态（hover 等）。
+// 注意：主色 #ff7d1d / hover #ff8f3d 需与 src/config/front.ts 保持同步。
+.front-hover-card {
+  transition:
+    box-shadow 0.25s ease,
+    transform 0.25s ease;
+
+  &:hover {
+    box-shadow: 0 8px 24px rgba(31, 35, 41, 0.08);
+    transform: translateY(-2px);
+  }
+}
+
+// 主按钮：尺寸由调用方按场景内联指定（搜索框大按钮 / 去领券小按钮）
+.front-btn {
+  border: none;
+  cursor: pointer;
+  color: #fff;
+  background: #ff7d1d;
+  transition: background 0.25s ease;
+
+  &:hover {
+    background: #ff8f3d;
+  }
+}
+
+// 主视觉里的热门标签
+.front-tag {
+  padding: 5px 14px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 18px;
+  color: #5f6672;
+  background: rgba(255, 255, 255, 0.9);
+  cursor: pointer;
+  transition:
+    color 0.2s ease,
+    background 0.2s ease;
+
+  &:hover {
+    color: #ff7d1d;
+    background: #fff;
+  }
+}
+
+// 顶部导航项
+.front-nav-item {
+  color: #3d4350;
+  transition: color 0.2s ease;
+
+  &:hover {
+    color: #ff7d1d;
+  }
+}
+
+.front-nav-active {
+  color: #ff7d1d;
+  font-weight: 600;
+
+  &:hover {
+    color: #ff7d1d;
+  }
+}
+
+// 板块右上角的“全部游戏 / 找陪玩”链接
+.front-link {
+  color: #9aa1ab;
+  transition: color 0.2s ease;
+
+  &:hover {
+    color: #ff7d1d;
+  }
+}
+
+// antd Carousel 指示点：按设计稿配色（当前项橙色，其余浅橙）。
+// antd 默认是白色圆点，这里需要 !important 压过组件默认样式
+.front-banner-dots li button {
+  background: rgba(255, 125, 29, 0.3) !important;
+}
+
+.front-banner-dots li.slick-active button {
+  background: #ff7d1d !important;
+}

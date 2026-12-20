@@ -1,0 +1,4 @@
+# 环境变量文件含数据库密码 / JWT 密钥 / LLM key，禁止入库
+.env
+.env.*
+!.env.example

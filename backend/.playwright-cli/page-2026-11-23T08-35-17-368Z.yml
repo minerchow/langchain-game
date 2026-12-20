@@ -1,0 +1,203 @@
+- generic [ref=f1e325]:
+  - banner [ref=f1e326]:
+    - generic [ref=f1e327]:
+      - generic [ref=f1e328] [cursor=pointer]: 一起开黑吧
+      - navigation [ref=f1e336]:
+        - generic [ref=f1e337] [cursor=pointer]: 首页
+        - generic [ref=f1e338] [cursor=pointer]: 找陪玩
+        - generic [ref=f1e340] [cursor=pointer]: 游戏专区
+        - generic [ref=f1e341] [cursor=pointer]: 消息
+        - generic [ref=f1e342] [cursor=pointer]: 帮助中心
+      - generic [ref=f1e343] [cursor=pointer]: 张三
+  - generic [ref=f1e351]:
+    - generic [ref=f1e352]:
+      - generic [ref=f1e353] [cursor=pointer]: 返回
+      - generic [ref=f1e356]: /
+      - generic [ref=f1e357] [cursor=pointer]: 找陪玩
+      - generic [ref=f1e358]: /
+      - generic [ref=f1e359]: 小鹿鹿
+    - generic [ref=f1e360]:
+      - generic [ref=f1e361]:
+        - generic [ref=f1e362]:
+          - generic [ref=f1e363]:
+            - generic [ref=f1e369] [cursor=pointer]:
+              - img "eye" [ref=f1e370]
+              - text: Preview
+            - generic [ref=f1e378]:
+              - generic [ref=f1e379]:
+                - heading "小鹿鹿" [level=2] [ref=f1e380]
+                - generic [ref=f1e381]: 平台认证
+              - generic [ref=f1e385]: "上海 · 21岁 · 声线: 甜妹音 · 入驻于 2026-11-21"
+              - generic [ref=f1e390]:
+                - generic [ref=f1e391]: 王者荣耀
+                - generic [ref=f1e392]: 吃鸡
+                - generic [ref=f1e393]: 声音甜
+                - generic [ref=f1e394]: 会唱歌
+          - generic [ref=f1e395]:
+            - generic [ref=f1e396]:
+              - generic [ref=f1e397]: "0"
+              - generic [ref=f1e400]: 综合评分
+            - generic [ref=f1e401]:
+              - generic [ref=f1e402]: "0"
+              - generic [ref=f1e403]: 累计接单
+            - generic [ref=f1e404]:
+              - generic [ref=f1e405]: "0"
+              - generic [ref=f1e406]: 粉丝关注
+            - generic [ref=f1e407]:
+              - generic [ref=f1e408]: ¥30起/时
+              - generic [ref=f1e410]: 服务价格
+        - generic [ref=f1e411]:
+          - heading "擅长游戏" [level=3] [ref=f1e413]
+          - generic [ref=f1e415]:
+            - generic [ref=f1e418]:
+              - generic [ref=f1e419]: 射击
+              - generic [ref=f1e420]: 王者荣耀-荣耀王者50星
+            - generic [ref=f1e423]:
+              - generic [ref=f1e424]: 竞速赛车
+              - generic [ref=f1e425]: QQ飞车-竞速传说
+            - generic [ref=f1e428]:
+              - generic [ref=f1e429]: 休闲消除
+              - generic [ref=f1e430]: 蛋仔派对-巅峰凤凰蛋
+        - generic [ref=f1e431]:
+          - heading "服务项目" [level=3] [ref=f1e433]
+          - generic [ref=f1e435]:
+            - generic [ref=f1e436] [cursor=pointer]:
+              - generic [ref=f1e442]:
+                - generic [ref=f1e443]: 英雄联盟-大乱斗娱乐
+                - generic [ref=f1e444]: 大乱斗娱乐陪玩，轻松愉快
+              - generic [ref=f1e445]:
+                - generic [ref=f1e446]:
+                  - generic [ref=f1e447]: ¥32
+                  - text: /小时
+                - button "立即预约" [ref=f1e448]
+            - generic [ref=f1e449] [cursor=pointer]:
+              - generic [ref=f1e456]:
+                - generic [ref=f1e457]: 王者荣耀-星耀包C上分
+                - generic [ref=f1e458]: 星耀-王者段位包C上分，可连麦教学
+              - generic [ref=f1e459]:
+                - generic [ref=f1e460]:
+                  - generic [ref=f1e461]: ¥35
+                  - text: /小时
+                - button "立即预约" [ref=f1e462]
+        - generic [ref=f1e463]:
+          - generic [ref=f1e464]:
+            - heading "可约时间" [level=3] [ref=f1e465]
+            - generic [ref=f1e466]: 点击选择时段，橙色为可预约
+          - generic [ref=f1e468]:
+            - generic [ref=f1e469]: 时段
+            - generic [ref=f1e470]:
+              - generic [ref=f1e471]: 今天
+              - generic [ref=f1e472]: 11/23
+            - generic [ref=f1e473]:
+              - generic [ref=f1e474]: 明天
+              - generic [ref=f1e475]: 11/24
+            - generic [ref=f1e476]:
+              - generic [ref=f1e477]: 周三
+              - generic [ref=f1e478]: 11/25
+            - generic [ref=f1e479]:
+              - generic [ref=f1e480]: 周四
+              - generic [ref=f1e481]: 11/26
+            - generic [ref=f1e482]:
+              - generic [ref=f1e483]: 周五
+              - generic [ref=f1e484]: 11/27
+            - generic [ref=f1e485]:
+              - generic [ref=f1e486]: 周六
+              - generic [ref=f1e487]: 11/28
+            - generic [ref=f1e488]:
+              - generic [ref=f1e489]: 周日
+              - generic [ref=f1e490]: 11/29
+            - generic [ref=f1e491]:
+              - generic [ref=f1e492]: 10:00
+              - generic [ref=f1e493]: 满
+              - generic [ref=f1e494] [cursor=pointer]: 可约
+              - generic [ref=f1e495] [cursor=pointer]: 可约
+              - generic [ref=f1e496] [cursor=pointer]: 可约
+              - generic [ref=f1e497] [cursor=pointer]: 可约
+              - generic [ref=f1e498] [cursor=pointer]: 可约
+              - generic [ref=f1e499] [cursor=pointer]: 可约
+            - generic [ref=f1e500]:
+              - generic [ref=f1e501]: 12:00
+              - generic [ref=f1e502]: 满
+              - generic [ref=f1e503] [cursor=pointer]: 可约
+              - generic [ref=f1e504] [cursor=pointer]: 可约
+              - generic [ref=f1e505] [cursor=pointer]: 可约
+              - generic [ref=f1e506] [cursor=pointer]: 可约
+              - generic [ref=f1e507] [cursor=pointer]: 可约
+              - generic [ref=f1e508] [cursor=pointer]: 可约
+            - generic [ref=f1e509]:
+              - generic [ref=f1e510]: 14:00
+              - generic [ref=f1e511]: 满
+              - generic [ref=f1e512] [cursor=pointer]: 可约
+              - generic [ref=f1e513] [cursor=pointer]: 可约
+              - generic [ref=f1e514] [cursor=pointer]: 可约
+              - generic [ref=f1e515] [cursor=pointer]: 可约
+              - generic [ref=f1e516] [cursor=pointer]: 可约
+              - generic [ref=f1e517] [cursor=pointer]: 可约
+            - generic [ref=f1e518]:
+              - generic [ref=f1e519]: 16:00
+              - generic [ref=f1e520]: 满
+              - generic [ref=f1e521] [cursor=pointer]: 可约
+              - generic [ref=f1e522] [cursor=pointer]: 可约
+              - generic [ref=f1e523] [cursor=pointer]: 可约
+              - generic [ref=f1e524] [cursor=pointer]: 可约
+              - generic [ref=f1e525] [cursor=pointer]: 可约
+              - generic [ref=f1e526] [cursor=pointer]: 可约
+            - generic [ref=f1e527]:
+              - generic [ref=f1e528]: 18:00
+              - generic [ref=f1e529] [cursor=pointer]: 可约
+              - generic [ref=f1e530] [cursor=pointer]: 可约
+              - generic [ref=f1e531] [cursor=pointer]: 可约
+              - generic [ref=f1e532] [cursor=pointer]: 可约
+              - generic [ref=f1e533] [cursor=pointer]: 可约
+              - generic [ref=f1e534] [cursor=pointer]: 可约
+              - generic [ref=f1e535] [cursor=pointer]: 可约
+            - generic [ref=f1e536]:
+              - generic [ref=f1e537]: 19:00
+              - generic [ref=f1e538] [cursor=pointer]: 可约
+              - generic [ref=f1e539] [cursor=pointer]: 可约
+              - generic [ref=f1e540] [cursor=pointer]: 可约
+              - generic [ref=f1e541] [cursor=pointer]: 可约
+              - generic [ref=f1e542] [cursor=pointer]: 可约
+              - generic [ref=f1e543] [cursor=pointer]: 可约
+              - generic [ref=f1e544] [cursor=pointer]: 可约
+            - generic [ref=f1e545]:
+              - generic [ref=f1e546]: 20:00
+              - generic [ref=f1e547] [cursor=pointer]: 可约
+              - generic [ref=f1e548] [cursor=pointer]: 可约
+              - generic [ref=f1e549] [cursor=pointer]: 可约
+              - generic [ref=f1e550] [cursor=pointer]: 可约
+              - generic [ref=f1e551] [cursor=pointer]: 可约
+              - generic [ref=f1e552] [cursor=pointer]: 可约
+              - generic [ref=f1e553] [cursor=pointer]: 可约
+            - generic [ref=f1e554]:
+              - generic [ref=f1e555]: 21:00
+              - generic [ref=f1e556] [cursor=pointer]: 可约
+              - generic [ref=f1e557] [cursor=pointer]: 可约
+              - generic [ref=f1e558] [cursor=pointer]: 可约
+              - generic [ref=f1e559] [cursor=pointer]: 可约
+              - generic [ref=f1e560] [cursor=pointer]: 可约
+              - generic [ref=f1e561] [cursor=pointer]: 可约
+              - generic [ref=f1e562] [cursor=pointer]: 可约
+            - generic [ref=f1e563]:
+              - generic [ref=f1e564]: 22:00
+              - generic [ref=f1e565] [cursor=pointer]: 可约
+              - generic [ref=f1e566] [cursor=pointer]: 可约
+              - generic [ref=f1e567] [cursor=pointer]: 可约
+              - generic [ref=f1e568] [cursor=pointer]: 可约
+              - generic [ref=f1e569] [cursor=pointer]: 可约
+              - generic [ref=f1e570] [cursor=pointer]: 可约
+              - generic [ref=f1e571] [cursor=pointer]: 可约
+      - generic [ref=f1e572]:
+        - generic [ref=f1e573]:
+          - generic [ref=f1e574]:
+            - generic [ref=f1e575]: 暂未选择服务
+            - generic [ref=f1e576]: 请在下方时间表选择时段
+          - generic [ref=f1e577]: "-"
+        - button "立即预约" [ref=f1e578] [cursor=pointer]
+        - button "聊一聊" [ref=f1e582] [cursor=pointer]
+        - generic [ref=f1e586]:
+          - generic [ref=f1e587]: 平台担保交易，服务不满意可退款
+          - generic [ref=f1e591]: 迟到 10 分钟无理由全额退款
+  - contentinfo [ref=f1e595]:
+    - generic [ref=f1e596]: 一起开黑吧 · 让每一局都有神队友
+    - generic [ref=f1e597]: © 2026 一起开黑吧 Demo · 页面数据为前端演示数据

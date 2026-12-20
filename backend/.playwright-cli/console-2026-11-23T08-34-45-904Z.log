@@ -1,0 +1,53 @@
+[     375ms] [INFO] [rsbuild] WebSocket connecting... @ http://localhost:3000/static/js/vendors-node_modules_pnpm_ant-design_colors_7_2_1_node_modules_ant-design_colors_es_index_js--5585ff.js:20710
+[     384ms] [INFO] %cDownload the React DevTools for a better development experience: https://reactjs.org/link/react-devtools font-weight:bold @ http://localhost:3000/static/js/react.js:29892
+[     403ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     443ms] [WARNING] ⚠️ React Router Future Flag Warning: React Router will begin wrapping state updates in `React.startTransition` in v7. You can use the `v7_startTransition` future flag to opt-in early. For more information, see https://reactrouter.com/v6/upgrading/future#v7_starttransition. @ http://localhost:3000/static/js/vendors-node_modules_pnpm_ant-design_colors_7_2_1_node_modules_ant-design_colors_es_index_js--5585ff.js:19359
+[     444ms] [WARNING] ⚠️ React Router Future Flag Warning: Relative route resolution within Splat routes is changing in v7. You can use the `v7_relativeSplatPath` future flag to opt-in early. For more information, see https://reactrouter.com/v6/upgrading/future#v7_relativesplatpath. @ http://localhost:3000/static/js/vendors-node_modules_pnpm_ant-design_colors_7_2_1_node_modules_ant-design_colors_es_index_js--5585ff.js:19359
+[     556ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     556ms] [LOG] GET 请求: /api/front/companion/filters {params: undefined, headers: Object, noToken: true} @ http://localhost:3000/static/js/index.js:1366
+[     557ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     558ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     558ms] [LOG] GET 请求: /api/front/companions {params: Object, headers: Object, noToken: true} @ http://localhost:3000/static/js/index.js:1366
+[     558ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     561ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     562ms] [LOG] GET 请求: /api/front/companion/filters {params: undefined, headers: Object, noToken: true} @ http://localhost:3000/static/js/index.js:1366
+[     562ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     563ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     563ms] [LOG] GET 请求: /api/front/companions {params: Object, headers: Object, noToken: true} @ http://localhost:3000/static/js/index.js:1366
+[     564ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     680ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     680ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     691ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     691ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     696ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     697ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     703ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     703ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     722ms] [INFO] [rsbuild] WebSocket connected. @ http://localhost:3000/static/js/vendors-node_modules_pnpm_ant-design_colors_7_2_1_node_modules_ant-design_colors_es_index_js--5585ff.js:20710
+[     722ms] [WARNING] ⚠ [eslint] [0m[0m
+  [2m│[0m [0m[4mE:\work\langchain-game\frontend\src\pages\compaionDetail.tsx[24m[0m
+  [2m│[0m [0m  [2m202:6[22m  [33mwarning[39m  React Hook useEffect has a missing dependency: 'navigate'. Either include it or remove the dependency array  [2mreact-hooks/exhaustive-deps[22m[0m
+  [2m│[0m [0m  [2m230:6[22m  [33mwarning[39m  React Hook useEffect has a missing dependency: 'detail'. Either include it or remove the dependency array    [2mreact-hooks/exhaustive-deps[22m[0m
+  [2m│[0m [0m[0m
+  [2m│[0m [0m[33m[1m✖ 2 problems (0 errors, 2 warnings)[22m[39m[0m
+  [2m│[0m [0m[33m[1m[22m[39m[0m @ http://localhost:3000/static/js/vendors-node_modules_pnpm_ant-design_colors_7_2_1_node_modules_ant-design_colors_es_index_js--5585ff.js:20718
+[   30460ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[   30460ms] [LOG] GET 请求: /api/front/companion/1 {params: undefined, headers: Object, noToken: true} @ http://localhost:3000/static/js/index.js:1366
+[   30461ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[   30461ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[   30462ms] [LOG] GET 请求: /api/front/companion/1 {params: undefined, headers: Object, noToken: true} @ http://localhost:3000/static/js/index.js:1366
+[   30462ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[   30530ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[   30531ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[   30548ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[   30548ms] [LOG] GET 请求: /api/front/companions {params: Object, headers: Object, noToken: true} @ http://localhost:3000/static/js/index.js:1366
+[   30548ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[   30599ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[   30600ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[  288339ms] [WARNING] ⚠ [eslint] [0m[0m
+  [2m│[0m [0m[4mE:\work\langchain-game\frontend\src\pages\compaionDetail.tsx[24m[0m
+  [2m│[0m [0m  [2m202:6[22m  [33mwarning[39m  React Hook useEffect has a missing dependency: 'navigate'. Either include it or remove the dependency array  [2mreact-hooks/exhaustive-deps[22m[0m
+  [2m│[0m [0m  [2m230:6[22m  [33mwarning[39m  React Hook useEffect has a missing dependency: 'detail'. Either include it or remove the dependency array    [2mreact-hooks/exhaustive-deps[22m[0m
+  [2m│[0m [0m[0m
+  [2m│[0m [0m[33m[1m✖ 2 problems (0 errors, 2 warnings)[22m[39m[0m
+  [2m│[0m [0m[33m[1m[22m[39m[0m @ http://localhost:3000/static/js/vendors-node_modules_pnpm_ant-design_colors_7_2_1_node_modules_ant-design_colors_es_index_js--5585ff.js:20718

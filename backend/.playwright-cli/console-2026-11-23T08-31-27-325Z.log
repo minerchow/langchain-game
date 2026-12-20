@@ -1,0 +1,60 @@
+[     457ms] [INFO] [rsbuild] WebSocket connecting... @ http://localhost:3000/static/js/vendors-node_modules_pnpm_ant-design_colors_7_2_1_node_modules_ant-design_colors_es_index_js--5585ff.js:20710
+[     480ms] [INFO] %cDownload the React DevTools for a better development experience: https://reactjs.org/link/react-devtools font-weight:bold @ http://localhost:3000/static/js/react.js:29892
+[     499ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     577ms] [WARNING] ⚠️ React Router Future Flag Warning: React Router will begin wrapping state updates in `React.startTransition` in v7. You can use the `v7_startTransition` future flag to opt-in early. For more information, see https://reactrouter.com/v6/upgrading/future#v7_starttransition. @ http://localhost:3000/static/js/vendors-node_modules_pnpm_ant-design_colors_7_2_1_node_modules_ant-design_colors_es_index_js--5585ff.js:19359
+[     577ms] [WARNING] ⚠️ React Router Future Flag Warning: Relative route resolution within Splat routes is changing in v7. You can use the `v7_relativeSplatPath` future flag to opt-in early. For more information, see https://reactrouter.com/v6/upgrading/future#v7_relativesplatpath. @ http://localhost:3000/static/js/vendors-node_modules_pnpm_ant-design_colors_7_2_1_node_modules_ant-design_colors_es_index_js--5585ff.js:19359
+[     679ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     679ms] [LOG] GET 请求: /api/front/companion/filters {params: undefined, headers: Object, noToken: true} @ http://localhost:3000/static/js/index.js:1366
+[     679ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     681ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     681ms] [LOG] GET 请求: /api/front/companions {params: Object, headers: Object, noToken: true} @ http://localhost:3000/static/js/index.js:1366
+[     681ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     684ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     684ms] [LOG] GET 请求: /api/front/companion/filters {params: undefined, headers: Object, noToken: true} @ http://localhost:3000/static/js/index.js:1366
+[     684ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     684ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     684ms] [LOG] GET 请求: /api/front/companions {params: Object, headers: Object, noToken: true} @ http://localhost:3000/static/js/index.js:1366
+[     685ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     800ms] [INFO] [rsbuild] WebSocket connected. @ http://localhost:3000/static/js/vendors-node_modules_pnpm_ant-design_colors_7_2_1_node_modules_ant-design_colors_es_index_js--5585ff.js:20710
+[     802ms] [ERROR] × [eslint] [0m[0m
+  [2m│[0m [0m[4mE:\work\langchain-game\frontend\src\pages\compaionDetail.tsx[24m[0m
+  [2m│[0m [0m    [2m7:9[22m   [31merror[39m  Replace `⏎··getFrontCompanionDetail,⏎··getFrontCompanions,⏎` with `·getFrontCompanionDetail,·getFrontCompanions·`                        [2mprettier/prettier[22m[0m
+  [2m│[0m [0m   [2m36:3[22m   [31merror[39m  Missing "key" prop for element in array                                                                                                  [2mreact/jsx-key[22m[0m
+  [2m│[0m [0m   [2m37:3[22m   [31merror[39m  Missing "key" prop for element in array                                                                                                  [2mreact/jsx-key[22m[0m
+  [2m│[0m [0m   [2m38:3[22m   [31merror[39m  Missing "key" prop for element in array                                                                                                  [2mreact/jsx-key[22m[0m
+  [2m│[0m [0m   [2m39:3[22m   [31merror[39m  Missing "key" prop for element in array                                                                                                  [2mreact/jsx-key[22m[0m
+  [2m│[0m [0m  [2m672:27[22m  [31merror[39m  Replace `⏎················title="可约时间"⏎················extra="点击选择时段，橙色为可预约"⏎··············` with `·title="可约时间"·extra="点击选择时段，橙色为可预约"`  [2mprettier/prettier[22m[0m
+  [2m│[0m [0m[0m
+  [2m│[0m [0m[31m[1m✖ 8 problems (6 errors, 2 warnings)[22m[39m[0m
+  [2m│[0m [0m[31m[1m[22m[39m[31m[1m  2 errors and 0 warnings potentially fixable with the `--fix` option.[22m[39m[0m
+  [2m│[0m [0m[31m[1m[22m[39m[0m @ http://localhost:3000/static/js/vendors-node_modules_pnpm_ant-design_colors_7_2_1_node_modules_ant-design_colors_es_index_js--5585ff.js:20726
+[     902ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     902ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     913ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     913ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     917ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     917ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     919ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[     920ms] [LOG] CROSS_ENV: dev @ http://localhost:3000/static/js/index.js:153
+[  170739ms] [ERROR] × [eslint] [0m[0m
+  [2m│[0m [0m[4mE:\work\langchain-game\frontend\src\pages\compaionDetail.tsx[24m[0m
+  [2m│[0m [0m    [2m7:9[22m   [31merror[39m  Replace `⏎··getFrontCompanionDetail,⏎··getFrontCompanions,⏎` with `·getFrontCompanionDetail,·getFrontCompanions·`                        [2mprettier/prettier[22m[0m
+  [2m│[0m [0m  [2m672:27[22m  [31merror[39m  Replace `⏎················title="可约时间"⏎················extra="点击选择时段，橙色为可预约"⏎··············` with `·title="可约时间"·extra="点击选择时段，橙色为可预约"`  [2mprettier/prettier[22m[0m
+  [2m│[0m [0m[0m
+  [2m│[0m [0m[31m[1m✖ 4 problems (2 errors, 2 warnings)[22m[39m[0m
+  [2m│[0m [0m[31m[1m[22m[39m[31m[1m  2 errors and 0 warnings potentially fixable with the `--fix` option.[22m[39m[0m
+  [2m│[0m [0m[31m[1m[22m[39m[0m @ http://localhost:3000/static/js/vendors-node_modules_pnpm_ant-design_colors_7_2_1_node_modules_ant-design_colors_es_index_js--5585ff.js:20726
+[  171300ms] [ERROR] × [eslint] [0m[0m
+  [2m│[0m [0m[4mE:\work\langchain-game\frontend\src\pages\compaionDetail.tsx[24m[0m
+  [2m│[0m [0m  [2m669:27[22m  [31merror[39m  Replace `⏎················title="可约时间"⏎················extra="点击选择时段，橙色为可预约"⏎··············` with `·title="可约时间"·extra="点击选择时段，橙色为可预约"`  [2mprettier/prettier[22m[0m
+  [2m│[0m [0m[0m
+  [2m│[0m [0m[31m[1m✖ 3 problems (1 error, 2 warnings)[22m[39m[0m
+  [2m│[0m [0m[31m[1m[22m[39m[31m[1m  1 error and 0 warnings potentially fixable with the `--fix` option.[22m[39m[0m
+  [2m│[0m [0m[31m[1m[22m[39m[0m @ http://localhost:3000/static/js/vendors-node_modules_pnpm_ant-design_colors_7_2_1_node_modules_ant-design_colors_es_index_js--5585ff.js:20726
+[  183724ms] [WARNING] ⚠ [eslint] [0m[0m
+  [2m│[0m [0m[4mE:\work\langchain-game\frontend\src\pages\compaionDetail.tsx[24m[0m
+  [2m│[0m [0m  [2m202:6[22m  [33mwarning[39m  React Hook useEffect has a missing dependency: 'navigate'. Either include it or remove the dependency array  [2mreact-hooks/exhaustive-deps[22m[0m
+  [2m│[0m [0m  [2m230:6[22m  [33mwarning[39m  React Hook useEffect has a missing dependency: 'detail'. Either include it or remove the dependency array    [2mreact-hooks/exhaustive-deps[22m[0m
+  [2m│[0m [0m[0m
+  [2m│[0m [0m[33m[1m✖ 2 problems (0 errors, 2 warnings)[22m[39m[0m
+  [2m│[0m [0m[33m[1m[22m[39m[0m @ http://localhost:3000/static/js/vendors-node_modules_pnpm_ant-design_colors_7_2_1_node_modules_ant-design_colors_es_index_js--5585ff.js:20718
