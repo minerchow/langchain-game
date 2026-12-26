@@ -18,6 +18,7 @@ import {
 import type { ColumnsType } from "antd/es/table";
 import type { UploadFile } from "antd/es/upload/interface";
 import {
+  MAX_FILES_PER_BATCH,
   askKb,
   deleteKbDocument,
   getKbDocuments,
@@ -35,11 +36,9 @@ const CATEGORY_TABS: { key: KbCategory; label: string }[] = [
   { key: "companion", label: "陪玩师资料" },
 ];
 
-// 后台入库结果的轮询：间隔与最长等待时间
+// 入库结果的轮询：间隔与最长等待时间（后端单份资料的入库超时是 600 秒，这里要等得比它久）
 const POLL_INTERVAL = 2000;
-const POLL_TIMEOUT = 10 * 60 * 1000;
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const POLL_TIMEOUT = 12 * 60 * 1000;
 
 const formatSize = (n: number) => {
   if (n < 1024) return `${n} B`;
@@ -50,6 +49,12 @@ const formatSize = (n: number) => {
 const formatTime = (value?: string) =>
   (value || "").replace("T", " ").slice(0, 19);
 
+// 正在等待入库结果、结束后要提示的资料
+interface WaitingDoc {
+  category: KbCategory;
+  since: number;
+}
+
 const KnowledgeBase = () => {
   const [category, setCategory] = useState<KbCategory>("game");
   const [data, setData] = useState<KbDocumentItem[]>([]);
@@ -57,6 +62,7 @@ const KnowledgeBase = () => {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [fileList, setFileList] = useState<UploadFile[]>([]);
+  // 只表示上传请求本身进行中，不包括后台入库
   const [uploading, setUploading] = useState(false);
   const [preview, setPreview] = useState<KbDocumentPreview | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -66,9 +72,21 @@ const KnowledgeBase = () => {
   const [sources, setSources] = useState<string[]>([]);
   const [asking, setAsking] = useState(false);
 
-  // 当前选中的分类：轮询结果只在仍停留在该分类时才刷新表格
+  // 当前选中的分类：列表结果只在仍停留在该分类时才写进表格
   const categoryRef = useRef(category);
   categoryRef.current = category;
+  // 离开页面后停止轮询，也不再弹提示
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // 等待入库结果的资料（id -> 所属分类与开始等待的时间）；waitingCount 只用来驱动轮询
+  const waitingRef = useRef(new Map<number, WaitingDoc>());
+  const [waitingCount, setWaitingCount] = useState(0);
 
   const fetchRows = useCallback(async (cat: KbCategory) => {
     const res = await getKbDocuments(cat);
@@ -78,6 +96,76 @@ const KnowledgeBase = () => {
     return res.data;
   }, []);
 
+  // 入库结束的资料汇总提示：成功的列出文件名，失败的带上原因；等得太久的提示仍在入库中
+  const notifyFinished = useCallback((rows: KbDocumentItem[]) => {
+    const waiting = waitingRef.current;
+    let changed = false;
+    const finished: KbDocumentItem[] = [];
+    for (const [id, item] of waiting) {
+      const row = rows.find((r) => r.id === id);
+      if (row?.ingest_status === "indexing") {
+        if (Date.now() - item.since > POLL_TIMEOUT) {
+          message.info(`「${row.original_name}」仍在入库中，可稍后刷新查看`);
+          waiting.delete(id);
+          changed = true;
+        }
+        continue;
+      }
+      waiting.delete(id); // 已结束，或已被删除
+      changed = true;
+      if (row) finished.push(row);
+    }
+    const ready = finished.filter((row) => row.ingest_status === "ready");
+    const stale = finished.filter((row) => row.ingest_status === "stale");
+    const failed = finished.filter((row) => row.ingest_status === "failed");
+    if (ready.length) {
+      message.success(
+        `${ready.map((row) => `「${row.original_name}」`).join("、")} 已入库`
+      );
+    }
+    stale.forEach((row) =>
+      message.warning(
+        `「${row.original_name}」重新入库失败，仍在使用上次的入库结果：${
+          row.ingest_error || "请稍后重新入库"
+        }`,
+        8
+      )
+    );
+    failed.forEach((row) =>
+      message.error(
+        `「${row.original_name}」入库失败：${row.ingest_error || "请稍后重新入库"}`,
+        8
+      )
+    );
+    if (changed) setWaitingCount(waiting.size);
+  }, []);
+
+  // 刷新列表：不触发 loading、不重置页码，并提示已经结束入库的资料；失败不打扰用户，下一轮重试
+  const refreshRows = useCallback(
+    async (cat: KbCategory) => {
+      let rows: KbDocumentItem[] = [];
+      try {
+        rows = await fetchRows(cat);
+      } catch {
+        return;
+      }
+      if (!mountedRef.current) return;
+      if (categoryRef.current === cat) {
+        setData(rows);
+      }
+      notifyFinished(rows);
+    },
+    [fetchRows, notifyFinished]
+  );
+
+  const startWaiting = useCallback((ids: number[], cat: KbCategory) => {
+    if (!mountedRef.current) return;
+    for (const id of ids) {
+      waitingRef.current.set(id, { category: cat, since: Date.now() });
+    }
+    setWaitingCount(waitingRef.current.size);
+  }, []);
+
   const fetchList = useCallback(
     async (cat: KbCategory) => {
       setLoading(true);
@@ -85,7 +173,6 @@ const KnowledgeBase = () => {
         const rows = await fetchRows(cat);
         if (categoryRef.current === cat) {
           setData(rows);
-          setPage(1);
         }
       } catch (error: any) {
         message.error(error?.response?.data?.message || "获取资料列表失败");
@@ -96,75 +183,50 @@ const KnowledgeBase = () => {
     [fetchRows]
   );
 
-  // 等待指定资料结束“入库中”：定时刷新列表，返回这些资料结束后的状态
-  const waitUntilIndexed = useCallback(
-    async (ids: number[], cat: KbCategory) => {
-      const deadline = Date.now() + POLL_TIMEOUT;
-      for (;;) {
-        await sleep(POLL_INTERVAL);
-        let rows: KbDocumentItem[] = [];
-        try {
-          rows = await fetchRows(cat);
-        } catch {
-          if (Date.now() > deadline) {
-            return [];
-          }
-          continue; // 轮询失败不打扰用户，下一轮重试
-        }
-        if (categoryRef.current === cat) {
-          setData(rows);
-        }
-        const watched = rows.filter((row) => ids.includes(row.id));
-        const stillIndexing = watched.some(
-          (row) => row.ingest_status === "indexing"
-        );
-        if (!stillIndexing || Date.now() > deadline) {
-          return watched;
-        }
-      }
-    },
-    [fetchRows]
-  );
-
-  // 入库结束后汇总提示：成功的列出文件名，失败的带上原因
-  const notifyIndexResult = (rows: KbDocumentItem[]) => {
-    const ready = rows.filter((row) => row.ingest_status === "ready");
-    const failed = rows.filter((row) => row.ingest_status === "failed");
-    if (ready.length) {
-      message.success(
-        `${ready.map((row) => `「${row.original_name}」`).join("、")} 已入库`
-      );
-    }
-    failed.forEach((row) =>
-      message.error(
-        `「${row.original_name}」入库失败：${row.ingest_error || "请稍后重新入库"}`,
-        8
-      )
-    );
-  };
-
+  // 切换分类：回到第一页，并清掉上一个分类的问答结果
   useEffect(() => {
+    setPage(1);
+    setAnswer("");
+    setSources([]);
     fetchList(category);
   }, [category, fetchList]);
+
+  const hasIndexing = data.some((row) => row.ingest_status === "indexing");
+
+  // 表格里有“入库中”的资料，或还有上传 / 重新入库的结果没等到时，定时刷新列表；页面在后台时暂停
+  useEffect(() => {
+    if (!hasIndexing && !waitingCount) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      const cats = new Set(
+        [...waitingRef.current.values()].map((item) => item.category)
+      );
+      if (hasIndexing) cats.add(category);
+      cats.forEach(refreshRows);
+    }, POLL_INTERVAL);
+    return () => clearInterval(timer);
+  }, [hasIndexing, waitingCount, category, refreshRows]);
 
   const handleUpload = async () => {
     const files = fileList
       .map((f) => f.originFileObj)
       .filter(Boolean) as File[];
     if (!files.length || uploading) return;
-    const target = category; // 上传期间切换分类时，仍按上传时的分类轮询
+    if (files.length > MAX_FILES_PER_BATCH) {
+      message.error(`单次最多上传 ${MAX_FILES_PER_BATCH} 个文件，请分批上传`);
+      return;
+    }
+    const target = category; // 上传期间切换分类时，仍按上传时的分类刷新和轮询
     setUploading(true);
     try {
       const res = await uploadKbDocuments(files, target);
       if (res.code === 200) {
         setFileList([]);
-        await fetchList(target);
+        await refreshRows(target);
         message.info("上传成功，正在后台入库");
-        notifyIndexResult(
-          await waitUntilIndexed(
-            res.data.map((row) => row.id),
-            target
-          )
+        startWaiting(
+          res.data.map((row) => row.id),
+          target
         );
       } else {
         message.error(res.message || "上传失败");
@@ -188,7 +250,11 @@ const KnowledgeBase = () => {
           const res = await deleteKbDocument(record.id);
           if (res.code === 200) {
             message.success("删除成功");
-            fetchList(category);
+            // 删掉的是当前页最后一条时退回上一页，其他情况停留在当前页
+            if (data.length - 1 <= (page - 1) * pageSize) {
+              setPage(Math.max(1, page - 1));
+            }
+            refreshRows(category);
           } else {
             message.error(res.message || "删除失败");
           }
@@ -204,7 +270,8 @@ const KnowledgeBase = () => {
       const res = await reingestKbDocument(record.id);
       if (res.code === 200) {
         message.info(`「${record.original_name}」正在重新入库`);
-        notifyIndexResult(await waitUntilIndexed([record.id], record.category));
+        await refreshRows(record.category);
+        startWaiting([record.id], record.category);
       } else {
         message.error(res.message || "重新入库失败");
       }
@@ -231,11 +298,14 @@ const KnowledgeBase = () => {
   const handleAsk = async () => {
     const text = question.trim();
     if (!text || asking) return;
+    const askedIn = category;
     setAsking(true);
     setAnswer("");
     setSources([]);
     try {
-      const res = await askKb(text, category);
+      const res = await askKb(text, askedIn);
+      // 提问期间切换了分类：结果不属于当前分类，不再显示
+      if (categoryRef.current !== askedIn) return;
       if (res.code === 200) {
         setAnswer(res.data.answer);
         setSources(res.data.sources);
@@ -271,10 +341,21 @@ const KnowledgeBase = () => {
     {
       title: "状态",
       dataIndex: "ingest_status",
-      width: 100,
+      width: 110,
       render: (status: KbIngestStatus, record) => {
         if (status === "ready") return <Tag color="success">已入库</Tag>;
         if (status === "indexing") return <Tag color="processing">入库中</Tag>;
+        if (status === "stale") {
+          return (
+            <Tooltip
+              title={`最近一次重新入库失败，仍在使用上次的入库结果：${
+                record.ingest_error || "请稍后重新入库"
+              }`}
+            >
+              <Tag color="warning">更新失败</Tag>
+            </Tooltip>
+          );
+        }
         return (
           <Tooltip title={record.ingest_error || "入库失败"}>
             <Tag color="error">失败</Tag>
@@ -345,8 +426,8 @@ const KnowledgeBase = () => {
           type="secondary"
           style={{ marginTop: 8, marginBottom: 0, fontSize: 12 }}
         >
-          支持 .txt / .md / .pdf / .docx，单个文件不超过 100
-          MiB。同名不可重复；扫描版 PDF
+          支持 .txt / .md / .pdf / .docx，单个文件不超过 100 MiB，单次最多{" "}
+          {MAX_FILES_PER_BATCH} 个。同名、同内容不可重复；扫描版 PDF
           可能抽不出文字。上传后向量入库在后台进行，结果见列表的入库状态。
         </Typography.Paragraph>
         <Table
@@ -419,6 +500,7 @@ const KnowledgeBase = () => {
           <>
             <Typography.Paragraph type="secondary">
               已抽取纯文本，共 {preview.char_count} 个字符
+              {preview.truncated && `，仅显示前 ${preview.text.length} 个字符`}
             </Typography.Paragraph>
             <pre
               style={{

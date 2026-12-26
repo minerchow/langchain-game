@@ -47,6 +47,11 @@ PERMISSIONS = [
     {"code": "order:create", "name": "创建订单", "description": "从预约创建支付订单并支付"},
     {"code": "order:read", "name": "查看任意订单", "description": "跨属主查看订单详情/列表"},
     {"code": "order:manage", "name": "管理订单", "description": "管理端订单列表/统计/关闭"},
+
+    # 资料库权限
+    {"code": "kb:read", "name": "查看游戏资料", "description": "资料库游戏资料的列表、预览与问答"},
+    {"code": "kb:read:companion", "name": "查看陪玩师资料", "description": "资料库陪玩师资料的列表、预览与问答"},
+    {"code": "kb:manage", "name": "管理资料库", "description": "上传、重新入库、删除资料"},
 ]
 
 # 预设角色及权限编码

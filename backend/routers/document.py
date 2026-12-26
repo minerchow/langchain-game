@@ -1,13 +1,17 @@
 """知识库文档管理：上传、列表、预览、删除、重新入库。
 
-管理接口要求 admin 角色。上传接口只同步保存文件并校验能否切分（任一文件失败则整批撤销），
+管理接口需要 kb:manage 权限，读接口按资料分类需要 kb:read / kb:read:companion 权限。
+上传接口只同步保存文件并校验能否切分（任一文件失败则整批撤销），
 向量入库在后台进行，结果通过列表接口的入库状态（ingest_status / ingest_error）查询。
 """
 import asyncio
+import hashlib
 import logging
+import threading
 import uuid
+from functools import partial
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Set, Tuple
 
 import anyio
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
@@ -22,15 +26,23 @@ from services.doc_rag_service import (
     DOC_EXTS,
     KB_CATEGORIES,
     KB_DIR,
+    KB_INDEX_TIMEOUT,
+    KB_MAX_AUTO_RESUME_ATTEMPTS,
+    KB_PREVIEW_MAX_CHARS,
+    MAX_FILES_PER_BATCH,
     MAX_FILE_SIZE,
     DocumentError,
+    chunk_ids,
     delete_by_doc_id,
+    delete_stale_chunks,
+    delete_version_chunks,
+    document_path,
     extract_document_text,
     load_chunks,
     write_chunks,
 )
 from utils.auth import get_current_user
-from utils.permissions import require_role
+from utils.permissions import KB_MANAGE, KB_READ, KB_READ_COMPANION, check_kb_category, require_permission
 from utils.response import success_response
 
 logger = logging.getLogger(__name__)
@@ -40,6 +52,8 @@ router = APIRouter(prefix="/api/documents", tags=["documents"])
 # 同时执行的后台入库任务数：多个上传批次一起入库时，限制打向 Embedding 服务的并发
 INDEX_CONCURRENCY = 2
 _index_semaphore = asyncio.Semaphore(INDEX_CONCURRENCY)
+# 启动时续跑的入库任务：持有引用，避免任务还没跑完就被垃圾回收
+_resume_tasks: Set[asyncio.Task] = set()
 
 
 def _serialize(doc) -> dict:
@@ -53,9 +67,10 @@ async def _get_doc_or_404(db: AsyncSession, doc_id: int):
     return doc
 
 
-async def _save_upload(upload: UploadFile, path: Path) -> int:
-    """把上传文件落盘（异步读写，不阻塞事件循环），返回字节数。"""
+async def _save_upload(upload: UploadFile, path: Path) -> Tuple[int, str]:
+    """把上传文件落盘（异步读写，不阻塞事件循环），返回字节数和文件内容的 SHA-256。"""
     size = 0
+    digest = hashlib.sha256()
     async with await anyio.open_file(path, "xb") as target:
         while True:
             chunk = await upload.read(64 * 1024)
@@ -64,22 +79,23 @@ async def _save_upload(upload: UploadFile, path: Path) -> int:
             size += len(chunk)
             if size > MAX_FILE_SIZE:
                 raise HTTPException(status_code=400, detail="单个文件不能超过 100 MiB")
+            digest.update(chunk)
             await target.write(chunk)
-    return size
+    return size, digest.hexdigest()
 
 
-def _delete_chunks_quietly(doc_id: int) -> None:
-    """尽力清理向量片段；向量库不可用时只记录日志，不中断后面的状态回写。"""
+async def _quietly(func, *args) -> None:
+    """在线程池执行向量库的清理操作；向量库不可用时只记录日志，不中断后面的状态回写。"""
     try:
-        delete_by_doc_id(doc_id)
+        await anyio.to_thread.run_sync(func, *args)
     except Exception:
-        logger.exception("清理文档向量片段失败，doc_id=%s", doc_id)
+        logger.exception("清理文档向量片段失败：%s doc_id=%s", func.__name__, args[0] if args else None)
 
 
 async def _discard_upload(db: AsyncSession, row_ids: List[int], paths: List[Path]) -> None:
     """上传失败时整批撤销：删除本批的记录和已落盘的原文件。
 
-    清理失败只记录日志，不掩盖原始错误；删不掉的记录会停在“入库中”，由启动恢复标记为失败。
+    清理失败只记录日志，不掩盖原始错误；删不掉的记录会停在“入库中”，由启动恢复重新排队。
     """
     try:
         await db.rollback()
@@ -96,12 +112,16 @@ async def _discard_upload(db: AsyncSession, row_ids: List[int], paths: List[Path
             pass
 
 
-async def _index_document(doc_id: int, chunks: Optional[List[Document]] = None) -> None:
+async def _index_document(doc_id: int, version: int, chunks: Optional[List[Document]] = None) -> None:
     """后台入库单个文档并回写结果；使用独立会话，不依赖已经结束的请求。
 
-    chunks 为空时（重新入库）从原文件重新提取。入库期间记录被删除则直接放弃。
+    这次入库的片段带版本号，不会覆盖旧版本：成功后先清理旧片段再回写状态
+    （回写之后才允许触发下一次入库），失败则只清理这次写入的片段，旧版本继续可检索。
+    chunks 为空时（重新入库、启动续跑）从原文件重新提取。
     """
     async with _index_semaphore:
+        # 超时后放弃等待：通知线程停止，它退出前会清理自己写入的片段
+        cancel = threading.Event()
         async with AsyncSessionLocal() as db:
             doc = await crud.get_kb_document_by_id(db, doc_id)
             if doc is None:
@@ -109,44 +129,63 @@ async def _index_document(doc_id: int, chunks: Optional[List[Document]] = None) 
             try:
                 if chunks is None:
                     chunks = await anyio.to_thread.run_sync(
-                        load_chunks, crud.document_path(doc.rel_path), doc.original_name, doc.id, doc.category
+                        load_chunks, document_path(doc.rel_path), doc.original_name, doc.id, doc.category
                     )
-                await anyio.to_thread.run_sync(write_chunks, chunks, doc.id)
+                with anyio.fail_after(KB_INDEX_TIMEOUT):
+                    await anyio.to_thread.run_sync(
+                        partial(write_chunks, chunks, doc.id, version, cancel=cancel),
+                        abandon_on_cancel=True,
+                    )
             except Exception as exc:
-                logger.exception("文档后台入库失败，doc_id=%s", doc_id)
-                error = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else "入库失败，请查看后端日志"
-                # 清掉可能已经写入的片段：入库失败的资料不应再被检索到
-                await anyio.to_thread.run_sync(_delete_chunks_quietly, doc.id)
-                await crud.set_ingest_result(db, doc.id, ingested=False, error=error[:500])
+                cancel.set()
+                if isinstance(exc, TimeoutError):
+                    logger.error("文档后台入库超时，doc_id=%s version=%s", doc_id, version)
+                    error = f"入库超过 {KB_INDEX_TIMEOUT} 秒未完成，请稍后重新入库"
+                else:
+                    logger.exception("文档后台入库失败，doc_id=%s version=%s", doc_id, version)
+                    error = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else "入库失败，请查看后端日志"
+                await _quietly(delete_version_chunks, doc.id, version)
+                await crud.finish_ingest(db, doc.id, version, error=error[:500])
                 await db.commit()
                 return
 
-            # 条件更新：记录在入库期间被删除时不再回写，并清掉刚写入的片段
-            updated = await crud.set_ingest_result(db, doc.id, ingested=True, error=None)
+            await _quietly(delete_stale_chunks, doc.id, chunk_ids(doc.id, version, len(chunks)))
+            updated = await crud.finish_ingest(db, doc.id, version, chunk_count=len(chunks))
             await db.commit()
-            if not updated:
-                await anyio.to_thread.run_sync(_delete_chunks_quietly, doc.id)
+        if not updated:
+            # 记录已删除，或已被新的入库取代：清掉这次写入的片段
+            await _quietly(delete_version_chunks, doc.id, version)
 
 
-async def _index_documents(pending: List[Tuple[int, List[Document]]]) -> None:
-    """后台依次入库一批文档。"""
-    for doc_id, chunks in pending:
-        await _index_document(doc_id, chunks)
+async def _index_documents(pending: List[Tuple[int, int, List[Document]]]) -> None:
+    """后台依次入库一批文档；单个文档的意外错误不影响后面的文档。"""
+    for doc_id, version, chunks in pending:
+        try:
+            await _index_document(doc_id, version, chunks)
+        except Exception:
+            # 回写状态失败时记录会停在“入库中”，下次启动由恢复逻辑续跑
+            logger.exception("文档后台入库异常，doc_id=%s version=%s", doc_id, version)
 
 
 async def recover_interrupted_documents() -> None:
-    """启动时处理停留在“入库中”的资料：入库任务随上次进程结束而中断。
+    """启动时处理停在“入库中”的资料：入库任务随上次进程结束而中断。
 
-    把它们标记为失败并清理残留片段，之后由管理员重新入库。
-    多进程部署时，这里会误判其他进程正在入库的资料，对方完成时会自行清理，不会留下脏数据。
+    入库是幂等的：自动重试次数未用完的换一个新版本重新排队；超过上限的标记为失败，
+    之后由管理员重新入库。两种情况都清理中断那次写入的片段。
+    多进程部署时，这里会打断其他进程正在进行的入库：对方完成时发现版本已被取代，
+    会清理自己写入的片段，不会留下脏数据，但那次入库要重做。
     """
     async with AsyncSessionLocal() as db:
-        doc_ids = await crud.fail_interrupted_documents(db)
+        resume, give_up = await crud.recover_interrupted_documents(db, KB_MAX_AUTO_RESUME_ATTEMPTS)
         await db.commit()
-    for doc_id in doc_ids:
-        await anyio.to_thread.run_sync(_delete_chunks_quietly, doc_id)
-    if doc_ids:
-        logger.warning("已将 %s 条入库中断的资料标记为失败：%s", len(doc_ids), doc_ids)
+    for doc_id, version in [(doc_id, old) for doc_id, old, _ in resume] + give_up:
+        await _quietly(delete_version_chunks, doc_id, version)
+    for doc_id, _, version in resume:
+        task = asyncio.create_task(_index_document(doc_id, version))
+        _resume_tasks.add(task)
+        task.add_done_callback(_resume_tasks.discard)
+    if resume or give_up:
+        logger.warning("入库中断的资料：续跑 %s 条，放弃 %s 条", len(resume), len(give_up))
 
 
 @router.get("")
@@ -155,7 +194,11 @@ async def list_documents(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """资料列表按分类入口筛选；未指定分类时返回全部。"""
+    """资料列表按分类入口筛选；未指定分类时只返回调用方有权限查看的分类。"""
+    if category is None and not (user.has_permission(KB_READ) and user.has_permission(KB_READ_COMPANION)):
+        # 两个分类的读权限没有凑齐时，不能借“全部分类”看到无权查看的那一个
+        category = "game" if user.has_permission(KB_READ) else "companion"
+    check_kb_category(user, category or "companion")
     rows = await crud.list_kb_documents(db, category)
     return success_response(
         message="获取资料列表成功",
@@ -169,7 +212,7 @@ async def upload_documents(
     files: List[UploadFile] = File(...),
     category: str = Form("game"),
     db: AsyncSession = Depends(get_db),
-    user: User = Depends(require_role("admin")),
+    user: User = Depends(require_permission(KB_MANAGE)),
 ):
     """批量上传资料：同步保存文件并校验能否切分，向量入库在后台进行。
 
@@ -177,13 +220,18 @@ async def upload_documents(
     """
     if category not in KB_CATEGORIES:
         raise HTTPException(status_code=400, detail="无效的资料分类")
+    check_kb_category(user, category)
     if not files:
         raise HTTPException(status_code=400, detail="请至少上传一个文件")
+    if len(files) > MAX_FILES_PER_BATCH:
+        raise HTTPException(
+            status_code=400, detail=f"单次最多上传 {MAX_FILES_PER_BATCH} 个文件，请分批上传"
+        )
 
     saved_paths: List[Path] = []   # 本批创建的原文件，失败时逐个删除
     rows = []                      # 本批新增的记录，入库前统一为“入库中”
     row_ids: List[int] = []        # 本批记录的 ID；回滚后不能再读 ORM 对象，撤销时按 ID 删除
-    pending = []                   # 已切分好的 (文档 ID, 片段)，供后台入库
+    pending = []                   # 已切分好的 (文档 ID, 版本号, 片段)，供后台入库
     names = set()                  # 本批已使用的原始文件名，防止批内重名
     try:
         for upload in files:
@@ -201,9 +249,14 @@ async def upload_documents(
             disk_name = f"{uuid.uuid4().hex}{ext}"
             path = KB_DIR / disk_name
             saved_paths.append(path)
-            size = await _save_upload(upload, path)
+            size, content_hash = await _save_upload(upload, path)
             if size == 0:
                 raise HTTPException(status_code=400, detail=f"文件不能为空：{original}")
+            duplicate = await crud.get_kb_document_by_hash(db, content_hash)
+            if duplicate:
+                raise HTTPException(
+                    status_code=400, detail=f"已有内容相同的资料：{duplicate.original_name}"
+                )
 
             row = await crud.create_kb_document(
                 db,
@@ -213,13 +266,15 @@ async def upload_documents(
                 size=size,
                 ext=ext,
                 category=category,
-                ingested=False,
+                ingesting=True,
+                ingest_version=1,
+                content_hash=content_hash,
             )
             rows.append(row)
             row_ids.append(row.id)
             # 在请求内完成文本提取与切分：文件有问题时立即反馈，并整批撤销
             chunks = await anyio.to_thread.run_sync(load_chunks, path, original, row.id, category)
-            pending.append((row.id, chunks))
+            pending.append((row.id, 1, chunks))
 
         # 记录先提交为“入库中”，向量写入交给后台任务，避免入库期间长时间占着数据库事务
         await db.commit()
@@ -240,8 +295,9 @@ async def preview_document(
     user: User = Depends(get_current_user),
 ):
     doc = await _get_doc_or_404(db, doc_id)
+    check_kb_category(user, doc.category)
     try:
-        text = await anyio.to_thread.run_sync(extract_document_text, crud.document_path(doc.rel_path))
+        text = await anyio.to_thread.run_sync(extract_document_text, document_path(doc.rel_path))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return success_response(
@@ -250,8 +306,9 @@ async def preview_document(
             id=doc.id,
             original_name=doc.original_name,
             ext=doc.ext,
-            text=text,
+            text=text[:KB_PREVIEW_MAX_CHARS],
             char_count=len(text),
+            truncated=len(text) > KB_PREVIEW_MAX_CHARS,
         ).model_dump(mode="json"),
     )
 
@@ -261,19 +318,19 @@ async def reingest_document(
     doc_id: int,
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
-    user: User = Depends(require_role("admin")),
+    user: User = Depends(require_permission(KB_MANAGE)),
 ):
     """重新提取、分块并入库（后台执行，接口立即返回）。"""
     doc = await _get_doc_or_404(db, doc_id)
-    if doc.ingest_status == "indexing":
+    check_kb_category(user, doc.category)
+    # 条件更新：并发触发时只有一个请求能开始入库；新片段全部写入之前，旧片段仍然可以被检索到
+    version = await crud.begin_reingest(db, doc)
+    if not version:
         raise HTTPException(status_code=400, detail="该资料正在入库中，请稍后再试")
-
-    # 标记为入库中；新片段全部写入之前，旧片段仍然可以被检索到
-    doc.ingested = False
-    doc.ingest_error = None
     await db.commit()
+    await db.refresh(doc)
 
-    background_tasks.add_task(_index_document, doc.id)
+    background_tasks.add_task(_index_document, doc.id, version)
     return success_response(message="已开始重新入库", data=_serialize(doc))
 
 
@@ -281,11 +338,12 @@ async def reingest_document(
 async def delete_document(
     doc_id: int,
     db: AsyncSession = Depends(get_db),
-    user: User = Depends(require_role("admin")),
+    user: User = Depends(require_permission(KB_MANAGE)),
 ):
     """删除资料记录、向量片段和原文件。"""
     doc = await _get_doc_or_404(db, doc_id)
-    path = crud.document_path(doc.rel_path)
+    check_kb_category(user, doc.category)
+    path = document_path(doc.rel_path)
     try:
         await anyio.to_thread.run_sync(delete_by_doc_id, doc.id)
     except Exception:
@@ -296,5 +354,6 @@ async def delete_document(
     try:
         path.unlink(missing_ok=True)
     except OSError:
-        pass  # 记录已删除；原文件清理失败仅记录，不影响本次删除结果
+        # 记录已删除；原文件成了孤儿文件，用重建脚本的 --check 可以找出来
+        logger.warning("资料记录已删除，但原文件清理失败：%s", path)
     return success_response(message="删除成功")

@@ -9,7 +9,11 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 echo [1/3] Starting Chroma :8002 ...
-start "chroma-8002" cmd /k ".venv\Scripts\chroma.exe run --path ./chroma_data --port 8002"
+REM Chroma writes temp files while compacting its metadata segment. When the system TEMP folder is
+REM not writable for this process, writes start failing with "Error in compaction" after a while.
+REM Give Chroma its own writable TEMP (data\ is git-ignored). Remove these two lines if not wanted.
+if not exist "data\tmp" mkdir "data\tmp"
+start "chroma-8002" cmd /k "set TEMP=%~dp0data\tmp&& set TMP=%~dp0data\tmp&& .venv\Scripts\chroma.exe run --path ./chroma_data --port 8002"
 
 REM let chroma be ready first, so RAG search won't fail at startup
 ping -n 4 127.0.0.1 >nul

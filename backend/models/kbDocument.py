@@ -10,7 +10,7 @@ class KbDocument(Base):
     """知识库文档：上传的原始文件记录及向量入库状态。
 
     与 services/doc_rag_service.py 配合：文件保存在 data/kb 下，
-    提取文本、分块后写入 Chroma，ingested 标记是否已成功入库。
+    提取文本、分块后写入 Chroma，ingested 标记是否已有可检索的向量。
     """
 
     __tablename__ = "kb_documents"
@@ -21,6 +21,7 @@ class KbDocument(Base):
             unique=True,
             mysql_length=191,
         ),
+        Index("uq_kb_documents_content_hash", "content_hash", unique=True),
         {"comment": "知识库文档"},
     )
 
@@ -41,15 +42,35 @@ class KbDocument(Base):
         comment="资料分类：game 游戏资料 / companion 陪玩师资料",
     )
     ingested: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, default=False, comment="是否已写入共享向量库"
+        Boolean, nullable=False, default=False, comment="是否有可检索的向量；重新入库期间和失败后保持不变"
+    )
+    ingesting: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0", comment="是否有入库任务正在进行"
+    )
+    ingest_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0",
+        comment="入库版本号：每次入库加 1，片段 ID 带着它以区别新旧版本",
+    )
+    ingest_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0",
+        comment="启动时自动续跑的次数，手动触发入库时清零",
+    )
+    chunk_count: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True, comment="最近一次成功入库写入的片段数，用于和向量库对账"
     )
     ingest_error: Mapped[Optional[str]] = mapped_column(
-        String(500), nullable=True, comment="最近一次入库失败的原因；入库中或成功时为空"
+        String(500), nullable=True,
+        comment="最近一次入库失败的原因；没有失败的入库时为空（已入库的资料重新入库失败时旧向量仍可检索）",
+    )
+    content_hash: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, comment="文件内容的 SHA-256，用于内容去重"
     )
 
     @property
     def ingest_status(self) -> str:
-        """入库状态：indexing 入库中 / ready 已入库 / failed 入库失败。"""
-        if self.ingested:
-            return "ready"
-        return "failed" if self.ingest_error else "indexing"
+        """入库状态：indexing 入库中 / ready 已入库 / stale 已入库但最近一次重新入库失败 / failed 入库失败。"""
+        if self.ingesting:
+            return "indexing"
+        if not self.ingested:
+            return "failed"
+        return "stale" if self.ingest_error else "ready"

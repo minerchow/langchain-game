@@ -15,7 +15,7 @@ MySQL（kb_documents 表）          ChromaDB（kb_docs 集合）
 问答：用户问题 → Embedding → Chroma 相似度检索 → 拼提示词 → LLM 作答
 ```
 
-关键设计决策：**元数据（状态机）在 MySQL，向量在 Chroma**。因为向量库不擅长事务和状态管理，而 MySQL 存不了向量。`ingested / ingest_error` 两个字段构成入库状态机（`models/kbDocument.py:50` 的 `ingest_status` 属性：indexing / ready / failed），这是保证“上传→异步入库”不丢账的核心。
+关键设计决策：**元数据（状态机）在 MySQL，向量在 Chroma**。因为向量库不擅长事务和状态管理，而 MySQL 存不了向量。`ingesting / ingested / ingest_error` 三个字段构成入库状态机（`models/kbDocument.py` 的 `ingest_status` 属性：indexing / ready / stale / failed），这是保证“上传→异步入库”不丢账的核心。
 
 ---
 
@@ -28,9 +28,10 @@ MySQL（kb_documents 表）          ChromaDB（kb_docs 集合）
 | `original_name`（唯一索引） | 防止同名文档重复上传 |
 | `disk_name` / `rel_path` | 用 uuid 重命名落盘，避免重名和路径遍历 |
 | `category` | game / companion，上传和检索时都按它过滤 |
-| `ingested` + `ingest_error` | 入库状态机：是否成功、失败原因（500 字截断） |
+| `ingesting` + `ingested` + `ingest_error` | 入库状态机：是否正在入库、是否有可检索的向量、最近一次失败原因（500 字截断） |
+| `ingest_version` | 入库版本号：片段 ID 带着它，新旧版本互不覆盖 |
 
-自己做时的要点：**状态字段一定要有**，因为向量化是耗时异步操作，必须能回答“这份文档现在能不能被检索到”、“上次为什么失败”。`crud/kbDocument.py:55` 的 `set_ingest_result` 用条件更新（只更新 `ingested=False AND ingest_error IS NULL` 的记录）——入库期间记录被删除时不再回写，转而清理已写入的向量，避免脏数据。
+自己做时的要点：**状态字段一定要有**，因为向量化是耗时异步操作，必须能回答“这份文档现在能不能被检索到”、“上次为什么失败”。`crud/kbDocument.py` 的 `begin_reingest`（触发入库）和 `finish_ingest`（回写结果）都是条件更新——前者保证并发触发时只有一个请求能开始入库，后者只在“仍在进行这一次入库（版本号一致）”时才回写；入库期间记录被删除时不再回写，转而清理已写入的向量，避免脏数据。
 
 ---
 
@@ -40,7 +41,7 @@ MySQL（kb_documents 表）          ChromaDB（kb_docs 集合）
 
 1. **校验**：扩展名白名单（`.txt/.md/.pdf/.docx`）、文件名长度、库内重名 + 批内重名检查（前端 accept 只是辅助，后端必须再校验）。
 2. **落盘**：`_save_upload` 流式读写（64KB 分块），边写边查 100MiB 上限；文件名 `{uuid}{ext}`，目录 `data/kb`。
-3. **插入 DB 记录**，`ingested=False`（状态 = indexing）。
+3. **插入 DB 记录**，`ingesting=True`（状态 = indexing）。
 4. **同步做文本提取 + 切片**（`load_chunks`，放线程池避免阻塞事件循环）：这一步在请求内完成，是为了**文件有问题时立即给用户报错并整批撤销**（`_discard_upload`：回滚 + 显式删记录 + 删文件，兼容 MyISAM 非事务引擎）。
 5. 提交后挂 `BackgroundTasks` 做向量化，接口立即返回“上传成功，正在后台入库”。
 
@@ -83,7 +84,7 @@ MySQL（kb_documents 表）          ChromaDB（kb_docs 集合）
    - 集合不存在时按 `{"hnsw:space": "cosine", "embedding_model": EMBEDDING_MODEL}` 创建
    - **校验建库时的 embedding 模型与当前配置一致**——换模型会导致向量维度/语义空间不匹配，检索全错。不一致直接报错并提示执行重建脚本
    - 距离度量不是 cosine 时记录警告（因为只有 cosine 距离才能换算成相似度做阈值过滤）
-4. **分批并发写入**：`EMBEDDING_BATCH=32` 个片段为一批，每批是一次 Embedding 请求 + 一次 `store.add_texts`；`ThreadPoolExecutor(4)` 并发（向 Chroma 写是同步阻塞调用）。**片段 ID 固定为 `kb-doc-{doc_id}-chunk-{index}`** —— 重复入库时按 ID 覆盖而非重复新增。
+4. **分批并发写入**：`EMBEDDING_BATCH=32` 个片段为一批，每批是一次 Embedding 请求 + 一次 `store.add_texts`；`ThreadPoolExecutor(4)` 并发（向 Chroma 写是同步阻塞调用）。**片段 ID 固定为 `kb-doc-{doc_id}-v{版本号}-chunk-{index}`** —— 同一版本重复写入按 ID 覆盖；重新入库写的是新版本，成功后才清理旧版本，失败只清理这次写的，已有的向量不受影响。写入失败时 `write_chunks` 会等在执行的批结束后清理本次写入的全部片段，不留下半成品。
 5. **幂等收尾**：写入后 `store.get(where={"doc_id": ...})` 拿到该文档现有片段，删除差集——重新入库后片段数变少时也能保证最终一致。
 
 删除（`delete_by_doc_id`）用 `where={"doc_id": ...}` 按 metadata 过滤删除，**不加载 embedding、不校验模型**（换模型后仍要能清理旧数据）。
@@ -125,7 +126,8 @@ MySQL（kb_documents 表）          ChromaDB（kb_docs 集合）
 
 ## 8. 运维与容错（决定系统能不能上生产）
 
-- **启动恢复**（`main.py:23` 调 `recover_interrupted_documents`）：进程重启会把停留在“入库中”（`ingested=False AND ingest_error IS NULL`）的记录标记为失败并清理残留片段——后台任务随进程死亡时不会留下永远的“入库中”。
+- **超时**（`doc_rag_service.py`）：向量库、Embedding 的单次请求和单份资料的入库总时长、单次检索总时长都有上限（`CHROMA_TIMEOUT` / `EMBEDDING_TIMEOUT` / `KB_INDEX_TIMEOUT` / `KB_SEARCH_TIMEOUT`）。chromadb 1.5.9 的 `HttpClient` 没有超时参数，是在创建客户端后给底层 httpx 会话设置的。不设超时时，两个挂起的任务就能占满入库名额。
+- **启动续跑**（`main.py` 调 `recover_interrupted_documents`）：进程重启后，停留在“入库中”（`ingesting=True`）的记录会换一个新版本重新排队（最多自动重试 `KB_MAX_AUTO_RESUME_ATTEMPTS` 次），超过次数才标记为失败并清理残留片段——后台任务随进程死亡时不会留下永远的“入库中”，也不需要人工重新入库。
 - **并发控制**：`_index_semaphore = Semaphore(2)` 限制同时执行的后台入库任务数，防止多个上传批次一起打爆 Embedding 服务。
 - **删除联动**：先删向量 → 再删 DB 记录 → 最后删原文件；向量清理失败直接报错（有脏向量比没记录更糟）。
 - **重建脚本**（`scripts/rebuild_kb_index.py`）：切换 Embedding 模型或距离度量后，`rebuild_collection` 先把所有已入库资料写入临时集合 `kb_docs_rebuild`，**全部成功后才删除旧集合并 rename**（Chroma 没有客户端 rename，用 `collection.modify(name=...)`），任一资料失败则中止且原集合不动——这就是 `_check_collection` 里模型不一致时敢直接报错的底气。
@@ -136,11 +138,11 @@ MySQL（kb_documents 表）          ChromaDB（kb_docs 集合）
 
 RAG 不只是后端，前端要把“后台正在入库”这段异步过程讲清楚。`frontend/src/api/kbDocument.ts` 定义了与后端一一对应的接口（列表 / 上传 / 预览 / 重新入库 / 删除 / 问答），页面在 `frontend/src/pages/knowledgeBase/index.tsx`：
 
-- 上传接口立即返回 `indexing` 状态的记录；页面用 `waitUntilIndexed`（`index.tsx:100`）按 2 秒间隔（`POLL_INTERVAL`）反复调 `getKbDocuments` 轮询，直到 watched 记录不再有 `indexing` 或超过 10 分钟（`POLL_TIMEOUT`）。
+- 上传接口立即返回 `indexing` 状态的记录；只要表格里有 `indexing` 的记录、或有上传 / 重新入库的结果还没等到，页面就按 2 秒间隔（`POLL_INTERVAL`）调 `getKbDocuments` 轮询，直到记录不再是 `indexing` 或超过 12 分钟（`POLL_TIMEOUT`）。上传按钮只在上传请求期间锁定，不用等后台入库完成。
 - 轮询期间切换分类用 `categoryRef` 保护：仍按发起时的分类轮询，结果只在用户仍停留该分类时才 `setData`，避免数据串页；轮询失败静默重试，不打扰用户。
-- 入库结束后 `notifyIndexResult` 汇总提示：`ready` 列文件名报成功，`failed` 带上 `ingest_error` 原因——这就是状态机字段 `ingest_error` 的用户可见价值。
+- 入库结束后 `notifyFinished` 汇总提示：`ready` 列文件名报成功，`failed` / `stale` 带上 `ingest_error` 原因——这就是状态机字段 `ingest_error` 的用户可见价值。
 - 问答区把 `answer` 与 `sources` 分开渲染：正文 + 引用来源列表，和 prompt 里“标明出处”的约束形成闭环。
-- 权限分工：上传 / 删除 / 重新入库要求 admin（`require_role("admin")`）；列表、预览、问答只需登录用户（`get_current_user`）。
+- 权限分工：上传 / 删除 / 重新入库要求 `kb:manage`；列表、预览、问答按资料分类要求 `kb:read` / `kb:read:companion`（权限码在 `utils/permissions.py`，问答接口另按 IP 限流）。
 
 自己做时：**后端状态机 → 前端轮询 → 可读的失败原因** 是一条完整链路；没有轮询，用户根本不知道后台是否还在入库。
 
@@ -192,14 +194,14 @@ RAG 不只是后端，前端要把“后台正在入库”这段异步过程讲�
 ---
 ## 总结：自己开发 RAG 的最小工作清单
 
-1. **设计状态表**：文件元数据 + `ingested` + `ingest_error` 状态机
+1. **设计状态表**：文件元数据 + `ingesting` + `ingested` + `ingest_error` 状态机，外加入库版本号 `ingest_version`
 2. **上传链路**：格式校验 → uuid 落盘 → 写记录（indexing）→ 同步提取切片校验 → 失败整批撤销
 3. **文本提取**：LangChain loader（TextLoader / PyPDFLoader / 自定义 StructuredDocxLoader）+ 编码兼容（UTF-8 优先 + GB18030 兜底）
 4. **切片**：中文按句末标点的递归切分；结构化文档按标题切章节 + 标题路径回填；每片段带 source/doc_id/section/page metadata
 5. **入库**：固定 ID 实现幂等、分批并 embedding、写后清理旧片段、记录建库模型便于校验
 6. **检索**：cosine 度量 + top_k + 相似度阈值 + metadata 过滤 + 可选 API rerank 精排，同步调用包线程池
 7. **回答**：无片段不调模型；prompt 强约束“只按片段回答 + 标明出处”；来源一并返回前端
-8. **运维**：启动恢复中断任务、并发限流、原子化重建脚本
+8. **运维**：启动续跑中断任务、入库 / 检索超时、并发限流、原子化重建脚本、`--check` 对账
 9. **前端闭环**：状态轮询 + 可读失败提示 + 来源展示，权限分工（管理 admin / 问答登录用户）
 10. **准备配置**：环境变量、Python 依赖；注意 `KB_COLLECTION` 与 `CHROMA_COLLECTION` 的区别
 11. **进阶演进**：rerank、混合检索、多轮改写、OCR、评测集调参、多租户隔离

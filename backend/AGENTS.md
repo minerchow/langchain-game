@@ -20,6 +20,7 @@ cache/         # base_cache.py: BaseCache（Redis 读缓存）
 services/      # rag_service / doc_rag_service / agent_service（向量检索与智能体，不走 4 层 CRUD）
 scripts/       # init_rbac.py init_menus.py create_admin.py build_companion_index.py rebuild_kb_index.py
 alembic/       # 唯一迁移入口；根目录 migrations/*.sql 是遗留脚本，勿用
+tests/         # unittest 单元测试，在 backend 下运行：.venv/Scripts/python.exe -m unittest discover -s tests -t .
 ```
 
 ## 4 层依赖方向

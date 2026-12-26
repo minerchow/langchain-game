@@ -5,7 +5,6 @@ import threading
 from datetime import date
 from typing import Optional
 
-from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, HTTPException
 from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
@@ -14,16 +13,19 @@ from models.user import User
 from schemas.kbDocument import KbAskRequest, KbAskResponse
 from services.doc_rag_service import KB_CATEGORIES, search_docs
 from utils.auth import get_current_user
+from utils.permissions import check_kb_category
+from utils.rate_limit import rate_limit
 from utils.response import success_response
 
-load_dotenv()
-
+# 环境变量由 config/db_conf.py 统一加载（所有入口都先导入它）
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_MODEL_NAME = os.getenv("LLM_MODEL_NAME", "")
 
 # 用户问题的长度上限（字符）：过长的输入没有检索意义，还会白白消耗向量化和模型调用
 MAX_QUESTION_LENGTH = 500
+# 同一 IP 每分钟最多提问次数：每次提问都有一次 Embedding 和一次模型调用的开销
+ASK_RATE_LIMIT = 20
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +76,7 @@ def _build_context(items: list[dict]) -> str:
     )
 
 
-@router.post("/ask")
+@router.post("/ask", dependencies=[Depends(rate_limit(limit=ASK_RATE_LIMIT, window=60, prefix="kb-ask"))])
 async def ask(body: KbAskRequest, user: User = Depends(get_current_user)):
     """在指定分类的上传资料中检索，并基于片段生成回答。"""
     question = body.question.strip()
@@ -85,6 +87,7 @@ async def ask(body: KbAskRequest, user: User = Depends(get_current_user)):
         raise HTTPException(status_code=400, detail=f"问题不能超过 {MAX_QUESTION_LENGTH} 个字符")
     if category not in KB_CATEGORIES:
         raise HTTPException(status_code=400, detail="无效的资料分类")
+    check_kb_category(user, category)
     if not LLM_API_KEY.strip():
         raise HTTPException(status_code=500, detail="未配置 LLM_API_KEY，请先填写模型密钥")
 

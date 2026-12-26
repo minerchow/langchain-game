@@ -3,6 +3,7 @@
 与 services/rag_service.py（陪玩师资料）共用同一套 Embedding 配置，
 但使用独立的 collection（KB_COLLECTION，默认 kb_docs），
 片段 metadata 带 category（game / companion），检索时按分类过滤。
+片段 ID 带入库版本号：重新入库写入新版本、成功后才清理旧版本，失败不影响已有向量。
 
 文本提取统一走 LangChain document_loaders（TextLoader / PyPDFLoader / 自定义 StructuredDocxLoader）。
 切分规则：Markdown / DOCX 先按标题切成章节（一节一个片段，超长章节再按句子切），
@@ -20,7 +21,6 @@ import anyio
 import charset_normalizer
 import chromadb
 import httpx
-from dotenv import load_dotenv
 from langchain_chroma import Chroma
 from langchain_community.document_loaders import PyPDFLoader, TextLoader
 from langchain_core.document_loaders import BaseLoader
@@ -28,14 +28,28 @@ from langchain_core.documents import Document
 from langchain_openai import OpenAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-load_dotenv()
+# 环境变量由 config/db_conf.py 统一加载（所有入口都先导入它）
 
-KB_COLLECTION = os.getenv("KB_COLLECTION", "kb_docs")
-CHROMA_HOST = os.getenv("CHROMA_HOST", "127.0.0.1")
-CHROMA_PORT = int(os.getenv("CHROMA_PORT", "8002"))
-EMBEDDING_API_KEY = os.getenv("EMBEDDING_API_KEY", "")
-EMBEDDING_BASE_URL = os.getenv("EMBEDDING_BASE_URL", "")
-EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3")
+
+def _env(name: str, default: str = "") -> str:
+    """读环境变量，空值视为未配置：os.getenv 的默认值只在变量不存在时生效，.env 里留空会拿到空串。"""
+    return os.getenv(name) or default
+
+
+KB_COLLECTION = _env("KB_COLLECTION", "kb_docs")
+CHROMA_HOST = _env("CHROMA_HOST", "127.0.0.1")
+CHROMA_PORT = int(_env("CHROMA_PORT", "8002"))
+EMBEDDING_API_KEY = _env("EMBEDDING_API_KEY")
+EMBEDDING_BASE_URL = _env("EMBEDDING_BASE_URL")
+EMBEDDING_MODEL = _env("EMBEDDING_MODEL", "BAAI/bge-m3")
+
+# 超时（秒）：向量库单次请求、Embedding 单次请求、单份资料入库总时长、单次检索总时长。
+# 不设超时时，一次挂起的请求会一直占着入库名额或线程池
+CHROMA_TIMEOUT = int(_env("CHROMA_TIMEOUT", "30"))
+EMBEDDING_TIMEOUT = int(_env("EMBEDDING_TIMEOUT", "60"))
+EMBEDDING_MAX_RETRIES = int(_env("EMBEDDING_MAX_RETRIES", "2"))
+KB_INDEX_TIMEOUT = int(_env("KB_INDEX_TIMEOUT", "600"))
+KB_SEARCH_TIMEOUT = int(_env("KB_SEARCH_TIMEOUT", "60"))
 
 # 资料分类入口：游戏资料与陪玩师资料，上传与问答共用。
 KB_CATEGORIES = {"game": "游戏资料", "companion": "陪玩师资料"}
@@ -45,26 +59,42 @@ KB_DIR = Path(__file__).resolve().parent.parent / "data" / "kb"
 KB_DIR.mkdir(parents=True, exist_ok=True)
 
 MAX_FILE_SIZE = 100 * 1024 * 1024  # 100 MiB
+# 单次上传的文件数上限：整批在请求内同步解析，批太大响应会被代理的超时掐断
+MAX_FILES_PER_BATCH = 20
+# 预览最多返回的字符数；全文动辄几十万字，直接渲染会卡住页面
+KB_PREVIEW_MAX_CHARS = 20000
 DOC_EXTS = {".txt", ".md", ".pdf", ".docx"}
 
 # 切分：单个片段的字符数上限、相邻片段的重叠字符数，以及单份资料的片段数上限
-CHUNK_SIZE = 500
-CHUNK_OVERLAP = 50
-KB_MAX_CHUNKS = int(os.getenv("KB_MAX_CHUNKS", "5000"))
+CHUNK_SIZE = int(_env("KB_CHUNK_SIZE", "500"))
+CHUNK_OVERLAP = int(_env("KB_CHUNK_OVERLAP", "50"))
+KB_MAX_CHUNKS = int(_env("KB_MAX_CHUNKS", "5000"))
 
 # 检索：最多取回的片段数，以及 cosine 相似度低于多少视为不相关
-KB_TOP_K = int(os.getenv("KB_TOP_K", "3"))
-KB_MIN_SIMILARITY = float(os.getenv("KB_MIN_SIMILARITY", "0.45"))
+KB_TOP_K = int(_env("KB_TOP_K", "3"))
+KB_MIN_SIMILARITY = float(_env("KB_MIN_SIMILARITY", "0.45"))
 
 # 检索侧 rerank：候选召回数、rerank 服务与模型；未配置时回退到向量相似度排序
-RERANK_CANDIDATES = int(os.getenv("RERANK_CANDIDATES", "10"))
-RERANK_API_KEY = os.getenv("RERANK_API_KEY", "")
-RERANK_BASE_URL = os.getenv("RERANK_BASE_URL", "")
-RERANK_MODEL = os.getenv("RERANK_MODEL", "")
+RERANK_CANDIDATES = int(_env("RERANK_CANDIDATES", "10"))
+RERANK_API_KEY = _env("RERANK_API_KEY")
+RERANK_BASE_URL = _env("RERANK_BASE_URL")
+RERANK_MODEL = _env("RERANK_MODEL")
 
 # 向量化：每批送去做 Embedding 的片段数（也是一次写入 Chroma 的条数）与并发的批数
-EMBEDDING_BATCH = 32
-KB_EMBEDDING_WORKERS = int(os.getenv("KB_EMBEDDING_WORKERS", "4"))
+EMBEDDING_BATCH = int(_env("KB_EMBEDDING_BATCH", "32"))
+KB_EMBEDDING_WORKERS = int(_env("KB_EMBEDDING_WORKERS", "4"))
+
+# 启动时自动续跑中断入库的次数上限：防止总是把进程打崩的资料每次启动都重来
+KB_MAX_AUTO_RESUME_ATTEMPTS = int(_env("KB_MAX_AUTO_RESUME_ATTEMPTS", "3"))
+
+
+def document_path(rel_path: str) -> Path:
+    """把相对路径解析为 data/kb 内的绝对路径，拒绝越出目录边界。"""
+    path = (KB_DIR / rel_path).resolve()
+    if not path.is_relative_to(KB_DIR.resolve()):
+        raise ValueError("非法资料路径")
+    return path
+
 
 # 集合的向量距离度量用 cosine（Chroma 默认是 l2），并记录建库时的向量模型以便校验
 COLLECTION_METADATA = {"hnsw:space": "cosine", "embedding_model": EMBEDDING_MODEL}
@@ -109,6 +139,8 @@ def get_embeddings() -> OpenAIEmbeddings:
                     # 兼容 OpenAI 兼容服务，避免按 OpenAI token 规则拆输入
                     check_embedding_ctx_length=False,
                     chunk_size=EMBEDDING_BATCH,
+                    timeout=EMBEDDING_TIMEOUT,
+                    max_retries=EMBEDDING_MAX_RETRIES,
                 )
     return _embeddings
 
@@ -120,6 +152,13 @@ def _get_chroma_client() -> chromadb.ClientAPI:
         with _client_lock:
             if _chroma_client is None:
                 _chroma_client = chromadb.HttpClient(host=CHROMA_HOST, port=CHROMA_PORT)
+                # chromadb 1.5.9 的 HttpClient 没有超时参数，底层 httpx 客户端默认永不超时。
+                # shortcut: 依赖私有属性 _server._session，chromadb 升级后若结构变化则退回无超时
+                session = getattr(getattr(_chroma_client, "_server", None), "_session", None)
+                if isinstance(session, httpx.Client):
+                    session.timeout = httpx.Timeout(CHROMA_TIMEOUT)
+                else:
+                    logger.warning("未能给 Chroma 客户端设置超时，请检查 chromadb 版本")
     return _chroma_client
 
 
@@ -444,63 +483,146 @@ def load_chunks(path: Path, source: str, doc_id: int, category: str = "game") ->
 # ---------------------------------------------------------------------------
 # 写入、删除、检索
 # ---------------------------------------------------------------------------
-def write_chunks(documents: List[Document], doc_id: int, collection: Optional[str] = None) -> int:
-    """把片段向量化并写入向量库，返回写入的片段数。
+# 按 ID 删除片段时每批的条数，避免单次请求过大
+_DELETE_BATCH = 1000
 
-    片段 ID 按 doc_id + 序号固定，重复写入会覆盖；全部写完后再删掉该文档已不存在的旧片段。
+
+def chunk_ids(doc_id: int, version: int, count: int) -> List[str]:
+    """片段 ID 带入库版本号：新旧版本互不覆盖，失败的一次可以单独清理。"""
+    return [f"kb-doc-{doc_id}-v{version}-chunk-{index}" for index in range(count)]
+
+
+def write_chunks(
+    documents: List[Document],
+    doc_id: int,
+    version: int,
+    collection: Optional[str] = None,
+    cancel: Optional[threading.Event] = None,
+) -> int:
+    """把片段向量化并写入向量库，返回写入的片段数；失败时不留下这次写入的任何片段。
+
+    同一版本重复写入会覆盖。旧版本的片段不在这里动：入库成功后由调用方调用 delete_stale_chunks，
+    这样重新入库失败时旧版本仍然可检索。
+    cancel 是异步侧超时后的放弃信号：还没开始的批不再执行，已写入的片段同样会被清理。
     """
     if not documents:
         raise ValueError("资料分块后没有可入库的文字")
     store = _open_collection(name=collection)
     texts = [document.page_content for document in documents]
     metadatas = [document.metadata for document in documents]
-    ids = [f"kb-doc-{doc_id}-chunk-{index}" for index in range(len(documents))]
+    ids = chunk_ids(doc_id, version, len(documents))
+
+    def add_batch(offset: int) -> None:
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("入库任务已放弃")
+        store.add_texts(
+            texts[offset:offset + EMBEDDING_BATCH],
+            metadatas[offset:offset + EMBEDDING_BATCH],
+            ids[offset:offset + EMBEDDING_BATCH],
+        )
+
+    failed = False
     pool = ThreadPoolExecutor(max_workers=KB_EMBEDDING_WORKERS)
     try:
         # 分批并发：每批一次 Embedding 请求加一次 Chroma 写入
         futures = [
-            pool.submit(
-                store.add_texts,
-                texts[offset:offset + EMBEDDING_BATCH],
-                metadatas[offset:offset + EMBEDDING_BATCH],
-                ids[offset:offset + EMBEDDING_BATCH],
-            )
+            pool.submit(add_batch, offset)
             for offset in range(0, len(texts), EMBEDDING_BATCH)
         ]
         for future in futures:
             future.result()
-        # 重新入库后片段数可能变少，清掉已不存在的旧片段，使重复入库真正幂等
-        existing = store.get(where={"doc_id": str(doc_id)}, include=[])["ids"]
-        stale = set(existing) - set(ids)
-        if stale:
-            store.delete(ids=list(stale))
     except Exception as exc:
-        logger.exception("文档向量入库失败，doc_id=%s", doc_id)
+        failed = True
+        if cancel is not None and cancel.is_set():
+            logger.warning("文档入库超时放弃，doc_id=%s version=%s", doc_id, version)
+        else:
+            logger.exception("文档向量入库失败，doc_id=%s version=%s", doc_id, version)
         raise RuntimeError("向量入库失败，请检查 Embedding 与 Chroma 服务配置及后端日志") from exc
     finally:
+        # 等正在执行的批结束后再清理，否则清理完还可能有片段写进来
         pool.shutdown(wait=True, cancel_futures=True)
+        if failed or (cancel is not None and cancel.is_set()):
+            try:
+                _delete_ids(store, ids)
+            except Exception:
+                logger.exception("清理入库失败的片段失败，doc_id=%s version=%s", doc_id, version)
     return len(documents)
 
 
-def ingest_kb_file(path: Path, source: str, doc_id: int, category: str = "game") -> int:
-    """提取文本、分块并写入向量库，返回实际保存的片段数。"""
-    return write_chunks(load_chunks(path, source, doc_id, category), doc_id)
+def _open_collection_for_cleanup(collection: Optional[str] = None) -> Optional[Chroma]:
+    """清理和对账用的集合句柄：不调用 Embedding 服务，也不校验向量模型（配置变更后仍要能清理）；集合不存在时返回 None。"""
+    try:
+        return _open_collection(with_embeddings=False, check=False, name=collection)
+    except chromadb.errors.NotFoundError:
+        return None
+
+
+def _doc_chunk_ids(store: Chroma, doc_id: int) -> List[str]:
+    return list(store.get(where={"doc_id": str(doc_id)}, include=[])["ids"])
+
+
+def _delete_ids(store: Chroma, ids: List[str]) -> None:
+    for offset in range(0, len(ids), _DELETE_BATCH):
+        store.delete(ids=ids[offset:offset + _DELETE_BATCH])
 
 
 def delete_by_doc_id(doc_id: int, collection: Optional[str] = None) -> None:
-    """按文档 ID 删除全部片段；集合不存在时没有可删除的内容。删除不调用 Embedding 服务。"""
-    try:
-        # 删除不校验向量模型：配置变更后仍然要能清理资料
-        store = _open_collection(with_embeddings=False, check=False, name=collection)
-    except chromadb.errors.NotFoundError:
+    """按文档 ID 删除全部片段（所有版本）；集合不存在时没有可删除的内容。"""
+    store = _open_collection_for_cleanup(collection)
+    if store is not None:
+        store.delete(where={"doc_id": str(doc_id)})
+
+
+def delete_version_chunks(doc_id: int, version: int, collection: Optional[str] = None) -> None:
+    """删除某一次入库（指定版本）写入的片段：这次入库失败、被放弃，或记录已被删除时使用。"""
+    store = _open_collection_for_cleanup(collection)
+    if store is None:
         return
-    store.delete(where={"doc_id": str(doc_id)})
+    prefix = f"kb-doc-{doc_id}-v{version}-chunk-"
+    _delete_ids(store, [chunk_id for chunk_id in _doc_chunk_ids(store, doc_id) if chunk_id.startswith(prefix)])
 
 
-def rebuild_collection(documents: Iterable[Tuple[int, Path, str, str]]) -> int:
-    """用给定的资料重建整个知识库集合，返回写入的片段数。
+def delete_stale_chunks(doc_id: int, keep_ids: List[str], collection: Optional[str] = None) -> None:
+    """删除该文档不在 keep_ids 里的片段，即旧版本入库留下的片段；入库成功后调用。"""
+    store = _open_collection_for_cleanup(collection)
+    if store is None:
+        return
+    keep = set(keep_ids)
+    _delete_ids(store, [chunk_id for chunk_id in _doc_chunk_ids(store, doc_id) if chunk_id not in keep])
 
-    documents 的每项为 (doc_id, 文件路径, 来源文件名, 分类)。先写入临时集合，
+
+def count_doc_chunks() -> Dict[str, int]:
+    """向量库中各资料的片段数（键为 doc_id 字符串），供对账脚本与资料记录比对；集合不存在时为空。"""
+    counts: Dict[str, int] = {}
+    store = _open_collection_for_cleanup()
+    if store is None:
+        return counts
+    offset = 0
+    while True:
+        metadatas = store.get(limit=_DELETE_BATCH, offset=offset, include=["metadatas"])["metadatas"]
+        for metadata in metadatas:
+            doc_id = str(metadata.get("doc_id"))
+            counts[doc_id] = counts.get(doc_id, 0) + 1
+        offset += len(metadatas)
+        if len(metadatas) < _DELETE_BATCH:
+            return counts
+
+
+def drop_collection() -> None:
+    """删除整个知识库集合：没有资料可重建时用它清掉残留片段，下次使用时会重新创建。"""
+    client = _get_chroma_client()
+    try:
+        client.delete_collection(KB_COLLECTION)
+    except chromadb.errors.NotFoundError:
+        pass
+    with _client_lock:
+        _collection_spaces.pop(KB_COLLECTION, None)
+
+
+def rebuild_collection(documents: Iterable[Tuple[int, Path, str, str, int]]) -> Dict[int, int]:
+    """用给定的资料重建整个知识库集合，返回每份资料写入的片段数。
+
+    documents 的每项为 (doc_id, 文件路径, 来源文件名, 分类, 入库版本)。先写入临时集合，
     全部成功后才替换原集合；任一资料失败则中止，原集合保持不变。
     """
     client = _get_chroma_client()
@@ -512,10 +634,10 @@ def rebuild_collection(documents: Iterable[Tuple[int, Path, str, str]]) -> int:
     with _client_lock:
         _collection_spaces.pop(temp_name, None)
 
-    total = 0
+    counts: Dict[int, int] = {}
     try:
-        for doc_id, path, source, category in documents:
-            total += write_chunks(load_chunks(path, source, doc_id, category), doc_id, collection=temp_name)
+        for doc_id, path, source, category, version in documents:
+            counts[doc_id] = write_chunks(load_chunks(path, source, doc_id, category), doc_id, version, temp_name)
     except Exception:
         try:
             client.delete_collection(temp_name)
@@ -532,7 +654,7 @@ def rebuild_collection(documents: Iterable[Tuple[int, Path, str, str]]) -> int:
     with _client_lock:
         _collection_spaces.pop(KB_COLLECTION, None)
         _collection_spaces.pop(temp_name, None)
-    return total
+    return counts
 
 
 def _chunk_location(metadata: Dict[str, Any]) -> str:
@@ -579,7 +701,7 @@ def _search_docs_sync(query: str, category: Optional[str] = None) -> Dict[str, A
     top_k = RERANK_CANDIDATES if rerank_on else KB_TOP_K
     try:
         store = _open_collection()
-        space = _check_collection(_get_chroma_client(), KB_COLLECTION)
+        space = _collection_spaces[KB_COLLECTION]  # 刚刚校验过并缓存了结果，不必再请求一次
         results = store.similarity_search_with_score(
             question, k=top_k, filter={"category": category} if category else None
         )
@@ -621,5 +743,13 @@ def _search_docs_sync(query: str, category: Optional[str] = None) -> Dict[str, A
 
 
 async def search_docs(query: str, category: Optional[str] = None) -> Dict[str, Any]:
-    """异步包装：chroma/langchain 调用是同步阻塞的，放到线程池执行。"""
-    return await anyio.to_thread.run_sync(_search_docs_sync, query, category)
+    """异步包装：chroma/langchain 调用是同步阻塞的，放到线程池执行。
+
+    超过 KB_SEARCH_TIMEOUT 秒不再等待（线程在后台自行结束），按检索失败返回。
+    """
+    try:
+        with anyio.fail_after(KB_SEARCH_TIMEOUT):
+            return await anyio.to_thread.run_sync(_search_docs_sync, query, category, abandon_on_cancel=True)
+    except TimeoutError:
+        logger.error("资料检索超过 %s 秒未返回，category=%s query=%r", KB_SEARCH_TIMEOUT, category, query[:50])
+        return {"ok": False, "error": "资料检索超时，请稍后重试", "items": []}

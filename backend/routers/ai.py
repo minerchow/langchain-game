@@ -1,14 +1,11 @@
 from typing import List
 
-from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from services.agent_service import stream_ask
 from utils.auth import get_current_user
-
-load_dotenv()
 
 router = APIRouter(prefix="/api/ai", tags=["ai"])
 

@@ -42,6 +42,11 @@ ORDER_CREATE = "order:create"
 ORDER_READ = "order:read"
 ORDER_MANAGE = "order:manage"
 
+# 资料库（kbDocument）：读权限按资料分类区分，陪玩师资料需要单独授权
+KB_READ = "kb:read"  # 游戏资料的列表、预览、问答
+KB_READ_COMPANION = "kb:read:companion"  # 陪玩师资料的列表、预览、问答
+KB_MANAGE = "kb:manage"  # 上传、重新入库、删除（仍需有所操作分类的读权限）
+
 
 # ==================== 属主检查 ====================
 
@@ -53,6 +58,16 @@ def check_own_or_permission(user: "User", full_permission: str, owner_id: Option
         status_code=status.HTTP_403_FORBIDDEN,
         detail="只能操作自己创建的资源"
     )
+
+
+def check_kb_category(user: "User", category: str) -> None:
+    """资料库按分类授权：访问指定分类需要对应的读权限码。"""
+    code = KB_READ_COMPANION if category == "companion" else KB_READ
+    if not user.has_permission(code):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"需要 {code} 权限"
+        )
 
 
 # ==================== 基于角色的检查 ====================

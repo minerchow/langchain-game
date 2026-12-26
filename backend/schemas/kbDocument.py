@@ -9,14 +9,13 @@ class KbDocumentResponse(BaseModel):
 
     id: int
     original_name: str  # 上传时的文件名，供页面显示
-    disk_name: str      # 为避免重名而生成的磁盘文件名
-    rel_path: str       # 相对于 data/kb 的保存路径
     size: int           # 文件大小，单位为字节
     ext: str            # 小写扩展名，例如 .pdf
     category: str = "game"  # 资料分类：game 游戏资料 / companion 陪玩师资料
-    ingested: bool      # 是否已写入共享向量库
-    ingest_status: str  # 入库状态：indexing 入库中 / ready 已入库 / failed 入库失败
-    ingest_error: Optional[str] = None  # 最近一次入库失败的原因，入库中或成功时为空
+    ingested: bool      # 是否有可检索的向量；重新入库期间和失败后保持不变
+    ingest_status: str  # 入库状态：indexing 入库中 / ready 已入库 / stale 已入库但最近一次重新入库失败 / failed 入库失败
+    ingest_error: Optional[str] = None  # 最近一次入库失败的原因，没有失败的入库时为空
+    chunk_count: Optional[int] = None  # 最近一次成功入库写入的片段数
     created_at: Optional[datetime] = None
 
     # 列表和上传服务返回 ORM 记录时，允许直接读取模型属性。
@@ -29,8 +28,9 @@ class KbDocumentPreviewResponse(BaseModel):
     id: int
     original_name: str
     ext: str
-    text: str        # 从文件中抽取、用于页面预览的纯文本
-    char_count: int  # text 的字符数，不是原文件的字节数
+    text: str        # 从文件中抽取、用于页面预览的纯文本；超过上限时只返回开头部分
+    char_count: int  # 抽取出的总字符数，不是原文件的字节数，也不是 text 的长度
+    truncated: bool  # text 是否因过长被截断
 
 
 class KbAskRequest(BaseModel):

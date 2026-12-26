@@ -100,7 +100,7 @@ MCP 工具一览（均为只读，用户身份从透传的 JWT 解析，模型�
 
 实现细节见文末「模块实现思路：kbDocument（资料库）」。
 
-> `kb_documents.ingest_error` 列由迁移 `f4a1c6d2e8b3` 添加，更新代码后先执行 `PYTHONPATH=. uv run python -m alembic upgrade head`。
+> `kb_documents.ingest_error` 列由迁移 `f4a1c6d2e8b3` 添加，入库版本相关的列（`ingesting` / `ingest_version` / `ingest_attempts` / `chunk_count` / `content_hash`）由迁移 `a7c3e9f1b5d2` 添加；更新代码后先执行 `PYTHONPATH=. uv run python -m alembic upgrade head`。
 
 ## 权限模型
 
@@ -1870,35 +1870,46 @@ transport: new DefaultChatTransport({
 | 建表 | `alembic/versions/e2f3a4b5c6d7_add_kb_documents_table.py`、`f4a1c6d2e8b3_add_kb_documents_ingest_error.py`（表也在 `game.sql` 快照中） | MySQL `kb_documents` 表 |
 | Model | `models/kbDocument.py` | ORM 实体 + 计算属性 `ingest_status` |
 | Schema | `schemas/kbDocument.py` | 资料记录 / 预览 / 问答的入参与响应 |
-| CRUD | `crud/kbDocument.py` | 数据访问、上传撤销、入库状态回写、路径安全解析 |
-| Service | `services/doc_rag_service.py` | 文本提取、切分、向量写入与检索、集合校验与重建 |
+| CRUD | `crud/kbDocument.py` | 数据访问、上传撤销、入库的触发与回写、启动续跑 |
+| Service | `services/doc_rag_service.py` | 文本提取、切分、带版本的向量写入与清理、检索、集合校验与重建、路径安全解析 |
 | Router | `routers/document.py`、`routers/kbAsk.py` | 上传编排、后台入库、问答 |
-| 脚本 | `scripts/rebuild_kb_index.py` | 重建整个向量集合 |
+| 脚本 | `scripts/rebuild_kb_index.py` | 重建整个向量集合；`--check` 只对账不重建 |
+| 端到端测试 | `scripts/e2e_kb.py` | 针对运行中的服务做端到端测试（a 上传校验 / b 入库状态 / c 问答权限限流 / e 启动续跑 / d 清理），密码经环境变量 `KB_E2E_PASSWORD` 传入 |
+| 测试 | `tests/test_doc_rag_service.py`、`tests/test_kb_ingest_flow.py` | 切分 / 编码 / 路径边界 / 片段清理，入库编排的版本、回写与超时 |
 | 前端 | `frontend/src/api/kbDocument.ts`、`frontend/src/pages/knowledgeBase/index.tsx` | 列表、上传、状态轮询、问答 |
 
 ### 1. 建表思路
 
 ```sql
 CREATE TABLE `kb_documents` (
-  `id`            int(11) NOT NULL AUTO_INCREMENT,
-  `original_name` varchar(255) NOT NULL COMMENT '原始文件名',
-  `disk_name`     varchar(255) NOT NULL COMMENT '磁盘文件名',
-  `rel_path`      varchar(512) NOT NULL COMMENT '相对 data/kb 的路径',
-  `size`          int(11)      NOT NULL COMMENT '字节数',
-  `ext`           varchar(20)  NOT NULL COMMENT '扩展名',
-  `category`      varchar(20)  NOT NULL DEFAULT 'game' COMMENT '资料分类：game 游戏资料 / companion 陪玩师资料',
-  `ingested`      tinyint(1)   NOT NULL COMMENT '是否已写入共享向量库',
-  `ingest_error`  varchar(500) NULL COMMENT '最近一次入库失败的原因；入库中或成功时为空',  -- 迁移 f4a1c6d2e8b3 追加，game.sql 快照里没有这一列
+  `id`             int(11) NOT NULL AUTO_INCREMENT,
+  `original_name`  varchar(255) NOT NULL COMMENT '原始文件名',
+  `disk_name`      varchar(255) NOT NULL COMMENT '磁盘文件名',
+  `rel_path`       varchar(512) NOT NULL COMMENT '相对 data/kb 的路径',
+  `size`           int(11)      NOT NULL COMMENT '字节数',
+  `ext`            varchar(20)  NOT NULL COMMENT '扩展名',
+  `category`       varchar(20)  NOT NULL DEFAULT 'game' COMMENT '资料分类：game 游戏资料 / companion 陪玩师资料',
+  `ingested`       tinyint(1)   NOT NULL COMMENT '是否有可检索的向量；重新入库期间和失败后保持不变',
+  `ingesting`      tinyint(1)   NOT NULL DEFAULT 0 COMMENT '是否有入库任务正在进行',
+  `ingest_version` int(11)      NOT NULL DEFAULT 0 COMMENT '入库版本号：每次入库加 1，片段 ID 带着它以区别新旧版本',
+  `ingest_attempts` int(11)     NOT NULL DEFAULT 0 COMMENT '启动时自动续跑的次数，手动触发入库时清零',
+  `chunk_count`    int(11)      NULL COMMENT '最近一次成功入库写入的片段数',
+  `ingest_error`   varchar(500) NULL COMMENT '最近一次入库失败的原因；没有失败的入库时为空',
+  `content_hash`   varchar(64)  NULL COMMENT '文件内容的 SHA-256，用于内容去重',
   `created_at` / `updated_at` datetime,
   PRIMARY KEY (`id`),
-  UNIQUE INDEX `uq_kb_documents_original_name`(`original_name`(191))
+  UNIQUE INDEX `uq_kb_documents_original_name`(`original_name`(191)),
+  UNIQUE INDEX `uq_kb_documents_content_hash`(`content_hash`)
 ) ENGINE=MyISAM ...
 ```
 
+`ingest_error` 由迁移 `f4a1c6d2e8b3` 追加，其余入库相关的列由迁移 `a7c3e9f1b5d2` 追加，`game.sql` 快照里都没有。
+
 - **表里不存正文和向量**：原文件落在 `data/kb/`，向量在 Chroma，表只管"元数据 + 入库状态"。原文件是唯一能重新生成向量的东西，所以删除资料时三处一起删；
 - **`original_name` 与 `disk_name` 分离**：磁盘文件名用 `uuid4().hex + 扩展名`，重名、中文、非法字符都不会出问题；原名只用于展示和查重；
-- **查重是"先查再插" + 唯一索引兜底**：与 gameCategory 同款，并发下靠索引保证不出现两条同名记录（撞索引由全局 `IntegrityError` 处理器转成 400）；
-- **三种入库状态只用两个字段表达**，不单独加 status 列：`ingested=True` 是已入库；`ingested=False` 且 `ingest_error` 为空是入库中；`ingested=False` 且 `ingest_error` 非空是入库失败，原因就写在这个字段里。`ingest_error` 由迁移 `f4a1c6d2e8b3` 追加，可空且无默认值，已有记录不受影响；
+- **查重是"先查再插" + 唯一索引兜底**：与 gameCategory 同款，并发下靠索引保证不出现两条同名记录（撞索引由全局 `IntegrityError` 处理器转成 400）。文件内容的 SHA-256 存进 `content_hash`，同样建了唯一索引：换个文件名上传同一份内容会被拒绝，避免同一段内容在检索结果里重复出现。旧资料这一列是空的，不参与比对；
+- **四种入库状态由三个字段表达**，不单独加 status 列：`ingesting=True` 是入库中（此时旧向量仍然可检索）；否则看 `ingested`，为 True 表示有可检索的向量，此时 `ingest_error` 为空是已入库、非空是"最近一次重新入库失败，仍在用旧向量"（`stale`）；`ingested=False` 是失败，原因写在 `ingest_error` 里；
+- **入库带版本号**：每次入库 `ingest_version` 加 1，片段 ID 里带着它。重新入库写的是新版本的片段，成功后才清理旧版本；失败只清理这一次写的，旧版本不受影响；
 - **无 DB 外键、硬删除**：资料记录没有"软删除后保留"的业务价值，删除即物理删除；
 - **表引擎是 MyISAM，不支持事务**：迁移脚本没有指定引擎，表沿用 MySQL 服务器的默认引擎（项目里经 Alembic 建立的表都是如此）。这意味着 `db.rollback()` 撤销不了已经插入的行，所以上传失败时的"整批撤销"是回滚之后再显式删除，而不是只靠回滚（见 Router 层）。
 
@@ -1910,42 +1921,48 @@ CREATE TABLE `kb_documents` (
 ```python
 @property
 def ingest_status(self) -> str:
-    """入库状态：indexing 入库中 / ready 已入库 / failed 入库失败。"""
-    if self.ingested:
-        return "ready"
-    return "failed" if self.ingest_error else "indexing"
+    """入库状态：indexing 入库中 / ready 已入库 / stale 已入库但最近一次重新入库失败 / failed 入库失败。"""
+    if self.ingesting:
+        return "indexing"
+    if not self.ingested:
+        return "failed"
+    return "stale" if self.ingest_error else "ready"
 ```
 
 ### 3. Schema 层思路
 
 按用例拆分，没有沿用 `*Base / *Create / *Update` 四段式（本模块没有"编辑资料"这个动作）：
 
-- `KbDocumentResponse`：资料记录 + `ingest_status` / `ingest_error`，上传结果和列表共用一份；
-- `KbDocumentPreviewResponse`：预览文本 + `char_count`（字符数，不是字节数）；
+- `KbDocumentResponse`：资料记录 + `ingest_status` / `ingest_error` / `chunk_count`，上传结果和列表共用一份。不返回 `disk_name` / `rel_path`：页面用不到，也没必要把服务器上的存储路径暴露出去；
+- `KbDocumentPreviewResponse`：预览文本 + `char_count`（抽取出的总字符数，不是字节数）+ `truncated`（超过 2 万字时只返回开头，此时 `text` 不是全文）；
 - `KbAskRequest{question, category}`：字段类型保持 `str`，"非空 / 长度 / 分类取值"这类带业务含义的校验放在路由里做。原因是**错误信封**：路由里抛 `HTTPException(400, "问题不能为空")`，经全局处理器变成 `{code, message, data}`；写成 Pydantic 约束则返回 FastAPI 默认的 422 `{"detail": [...]}`，和其他接口对不上；
 - `KbAskResponse{answer, sources}`：`sources` 是去重后的出处标签，例如 `游戏资料.md（四、第五人格）`。
 
 ### 4. CRUD 层思路
 
-全异步、只操作 session。查询、新增、删除是常规写法（`delete_kb_documents_by_ids` 供上传失败时撤销本批记录），特色在后三个函数：
+全异步、只操作 session。查询、新增、删除是常规写法（`delete_kb_documents_by_ids` 供上传失败时撤销本批记录，`get_kb_document_by_hash` 供上传前按内容去重），特色在这三个函数。它们都是**条件更新**：把前置条件写进 `WHERE`，用 `rowcount` 判断有没有生效，相当于一次轻量的乐观锁。
 
-- `set_ingest_result(db, doc_id, *, ingested, error)`：**条件更新**。把"仍处于入库中"写进 `WHERE`，再用 `rowcount` 判断有没有更新到——后台任务跑完时，记录可能已经被用户删掉，这时不能把一条不存在的记录改回去：
+- `begin_reingest(db, doc)`：触发重新入库。只有"不在入库中、且版本号没变"才生效，生效时版本号加 1 并返回新版本号，否则返回 0。并发点两次"重新入库"时只有一个请求能成功，另一个拿到 400。不加这道条件的话，两个后台任务先后回写，后一个会以为记录已被删除而清空全部片段：
 
 ```python
+version = doc.ingest_version + 1
 result = await db.execute(
     update(KbDocument)
     .where(
-        KbDocument.id == doc_id,
-        KbDocument.ingested.is_(False),
-        KbDocument.ingest_error.is_(None),
+        KbDocument.id == doc.id,
+        KbDocument.ingesting.is_(False),
+        KbDocument.ingest_version == doc.ingest_version,
     )
-    .values(ingested=ingested, ingest_error=error)
+    .values(ingesting=True, ingest_version=version, ingest_error=None, ingest_attempts=0)
+    .execution_options(synchronize_session=False)
 )
-return result.rowcount == 1
+return version if result.rowcount == 1 else 0
 ```
 
-- `fail_interrupted_documents(db)`：启动时把停在"入库中"的记录统一标记为"入库中断，请重新入库"，返回这些记录的 ID，交给调用方去清理向量；
-- `document_path(rel_path)`：把相对路径还原成绝对路径，`resolve()` 之后用 `is_relative_to(KB_DIR)` 挡住 `../../.env` 这类目录穿越。`rel_path` 虽然只由服务端写入，但它是"路径"而不是普通字符串，从数据库读出来再拼路径之前必须校验边界。
+- `finish_ingest(db, doc_id, version, *, error, chunk_count)`：后台入库结束时回写，只更新"仍在进行这一次入库"（`ingesting` 为真且版本号一致）的记录。入库期间记录被删除、或被新的入库取代时不做任何改动，由调用方清理这次写入的片段。失败时不动 `ingested`，旧版本的片段继续可检索；
+- `recover_interrupted_documents(db, max_attempts)`：启动时处理停在"入库中"的记录。自动重试次数（`ingest_attempts`）没用完的保持入库中、版本号加 1，交给调用方重新排队；用完的标记为"入库中断，请重新入库"。两种情况都把要清理片段的版本号返回给调用方。
+
+`document_path(rel_path)`（把相对路径还原成绝对路径，`resolve()` 之后用 `is_relative_to(KB_DIR)` 挡住 `../../.env` 这类目录穿越）放在 `services/doc_rag_service.py`：它依赖 service 里的 `KB_DIR`，放进 CRUD 会让数据访问层反向依赖业务服务。`rel_path` 虽然只由服务端写入，但它是"路径"而不是普通字符串，从数据库读出来再拼路径之前必须校验边界。
 
 ### 5. Service 层思路（`services/doc_rag_service.py`）
 
@@ -1988,35 +2005,40 @@ def get_embeddings() -> OpenAIEmbeddings:
 - **集合句柄每次重新取**（一次轻量请求），不缓存。集合会被重建脚本整体替换，缓存句柄会指向已经不存在的旧集合；取句柄失败时清掉缓存重试，集合被外部清空后也能自动重建；
 - 度量只能在**创建时**指定（metadata 里的 `hnsw:space`），已存在的集合改不了——这正是需要 `rebuild_kb_index` 脚本的原因。
 
-**④ 写入：固定 ID，先写后删**
+**④ 写入：带版本的固定 ID，失败不留痕迹**
 
-- 片段 ID 固定为 `kb-doc-{doc_id}-chunk-{序号}`，`add_texts` 底层是 upsert，重复写入就是覆盖；
-- 只覆盖并不够：重新入库后片段数变少时，多出来的旧片段会残留。所以全部写完后再查出该文档现有的 ID，删掉不在新集合里的那些——"覆盖 + 清理残留"合起来才是幂等；
-- **并发**：每 32 个片段一批，`ThreadPoolExecutor` 同时跑 `KB_EMBEDDING_WORKERS`（默认 4）批，每批一次 Embedding 请求加一次 Chroma 写入。`future.result()` 让任何一批的异常在调用线程重新抛出，`cancel_futures=True` 取消还没开始的批。
+- 片段 ID 固定为 `kb-doc-{doc_id}-v{版本号}-chunk-{序号}`。同一版本重复写入会覆盖（`add_texts` 底层是 upsert），不同版本互不影响；
+- `write_chunks` 只负责写本次版本，**失败时不留下这次写入的任何片段**：任何一批出错，等正在执行的批结束后再按 ID 清理（先清理再等的话，清理完还可能有片段写进来）；
+- 旧版本不在这里动。入库成功后由路由层调用 `delete_stale_chunks(doc_id, keep_ids)`，删掉该文档不在新 ID 集合里的片段。顺序是"写新版本 → 清理旧版本 → 回写状态"，回写之后才允许触发下一次入库，所以清理不会误伤更新的版本；重新入库失败时旧版本原封不动，仍然可检索；
+- **超时与放弃**：路由层用 `anyio.fail_after(KB_INDEX_TIMEOUT)` 给单份资料的入库设总时长上限，到点后不再等待（`abandon_on_cancel=True`），并通过 `cancel` 事件通知 `write_chunks`：还没开始的批不再执行，已写入的片段在退出前清理。chromadb 1.5.9 的 `HttpClient` 没有超时参数（底层是 `httpx.Client(timeout=None)`），所以创建客户端后直接给底层会话设置超时；Embedding 请求同样设了超时和重试次数。不这样做的话，两个挂起的任务就能占满 `Semaphore(2)` 的名额，之后的入库永远排队；
+- **并发**：每批 `KB_EMBEDDING_BATCH`（默认 32）个片段，`ThreadPoolExecutor` 同时跑 `KB_EMBEDDING_WORKERS`（默认 4）批，每批一次 Embedding 请求加一次 Chroma 写入。`future.result()` 让任何一批的异常在调用线程重新抛出，`cancel_futures=True` 取消还没开始的批。
 
 **⑤ 检索：带分数，并设相关性阈值**
 
 - 最多取回 `KB_TOP_K`（默认 3）个片段。`similarity_search_with_score` 返回距离；cosine 集合里距离 = 1 − 相似度。低于 `KB_MIN_SIMILARITY`（默认 0.45）的片段视为不相关直接丢弃，全部被丢弃时返回空列表，问答接口直接回复固定文案，不再调用模型；
 - 阈值只对 cosine 集合生效：l2 距离换算不成相似度，在旧的 L2 集合上过滤会误伤。集合不是 cosine 时，首次使用会打一条告警；
 - 每次检索都在日志里打印各片段的相似度（`资料检索 category=… question=… scores=[…]`），阈值就靠它来校准。
+- 检索有总时长上限 `KB_SEARCH_TIMEOUT`（默认 60 秒）：到点后不再等待线程，按检索失败返回，不让一次挂起的检索一直占着线程池。
 
 ### 6. Router 层思路
 
-两个 router，6 个接口：
+两个 router，6 个接口。权限码在 `utils/permissions.py`：
 
 | 方法 | 路径 | 鉴权 | 功能 |
 |------|------|------|------|
-| GET | `/api/documents` | 登录 | 资料列表（可按分类筛选），带入库状态 |
-| POST | `/api/documents` | admin | 批量上传：同步保存并校验，向量入库转后台 |
-| GET | `/api/documents/{doc_id}/preview` | 登录 | 预览提取出的文本 |
-| POST | `/api/documents/{doc_id}/reingest` | admin | 重新入库（后台执行） |
-| DELETE | `/api/documents/{doc_id}` | admin | 删除记录、向量片段和原文件 |
-| POST | `/api/kb/ask` | 登录 | 按分类检索片段并作答 |
+| GET | `/api/documents` | 分类读权限 | 资料列表（可按分类筛选），带入库状态；未指定分类时只返回有权限看的分类 |
+| POST | `/api/documents` | `kb:manage` + 分类读权限 | 批量上传（单次最多 20 个）：同步保存并校验，向量入库转后台 |
+| GET | `/api/documents/{doc_id}/preview` | 分类读权限 | 预览提取出的文本（最多 2 万字） |
+| POST | `/api/documents/{doc_id}/reingest` | `kb:manage` + 分类读权限 | 重新入库（后台执行） |
+| DELETE | `/api/documents/{doc_id}` | `kb:manage` + 分类读权限 | 删除记录、向量片段和原文件 |
+| POST | `/api/kb/ask` | 分类读权限；同一 IP 每分钟 20 次 | 按分类检索片段并作答 |
+
+游戏资料的读权限是 `kb:read`，陪玩师资料是 `kb:read:companion`（`check_kb_category` 按分类检查）。
 
 本模块 router 层的关键设计：
 
 - **上传拆成"同步校验 + 异步入库"两段**。同步段做确定性的事：校验文件名 / 扩展名 / 重名 → 异步写盘（超过 100 MiB 中止）→ 建记录（`ingested=False`）→ 提取并切分；全部通过才 `commit`。此时还没写任何向量，所以失败时不需要清理向量库。文件损坏、空白、编码不对这类错误当场反馈给用户，整批撤销；
-- **不信任客户端上传的文件名**：只取 `Path(upload.filename).name`（文件名部分），长度不超过 255；落盘用的名字由服务端生成（`uuid4().hex + 扩展名`），客户端传什么路径都影响不到保存位置。重名检查同时查数据库和本批已用过的名字（批内两个同名文件也会被拦下）；
+- **不信任客户端上传的文件名**：只取 `Path(upload.filename).name`（文件名部分），长度不超过 255；落盘用的名字由服务端生成（`uuid4().hex + 扩展名`），客户端传什么路径都影响不到保存位置。重名检查同时查数据库和本批已用过的名字（批内两个同名文件也会被拦下）。写盘的同时计算文件内容的 SHA-256，查到内容相同的资料就拒绝：换个文件名再传同一份内容没有意义，只会在检索结果里重复出现。单次最多 `MAX_FILES_PER_BATCH`（20）个文件——整批在请求内同步解析，批太大响应会被反向代理的超时掐断，用户看到失败，服务端其实还在处理；
 - **整批撤销 = 回滚 + 显式删除**。`kb_documents` 是 MyISAM，`rollback()` 撤销不了已插入的行，所以回滚之后还要按本批记录的 ID 删一次；InnoDB 下这些行已经被回滚，这次删除影响 0 行，两种引擎结果一致。清理过程出任何错都只记日志，不掩盖原始错误。本批记录的 ID 在建记录时就记进 `row_ids`——回滚后 ORM 实例会被 expire，异步环境下再读 `row.id` 会报错：
 
 ```python
@@ -2037,11 +2059,12 @@ async def _discard_upload(db: AsyncSession, row_ids: List[int], paths: List[Path
 ```
 
 - **慢且可能失败的外部调用交给 `BackgroundTasks`**：响应发出后再执行 `_index_documents`，把已经切好的片段直接传过去，不必重新解析文件。请求的数据库事务只包住同步段；后台任务另开会话，入库期间占用的连接数不超过 `INDEX_CONCURRENCY`（2）。请求立即返回，也不受代理超时影响；
-- **后台任务用独立会话 + 条件回写**。请求结束时 `get_db` 的会话已经关闭，任务里用 `AsyncSessionLocal()` 新开一个；`asyncio.Semaphore(2)` 限制同时进行的入库任务数。成功时 `set_ingest_result(ingested=True)`，没更新到说明记录已被删除，顺手清掉刚写的片段；失败时清掉可能写入的一半，再把原因写进 `ingest_error`（代码有删减）：
+- **后台任务用独立会话 + 条件回写**。请求结束时 `get_db` 的会话已经关闭，任务里用 `AsyncSessionLocal()` 新开一个；`asyncio.Semaphore(2)` 限制同时进行的入库任务数。写完先清理旧版本，再按版本号回写：没更新到说明记录已被删除或被新的入库取代，清掉这次写的片段；失败时只清这次写的，旧版本不动（代码有删减）：
 
 ```python
-async def _index_document(doc_id: int, chunks: Optional[List[Document]] = None) -> None:
+async def _index_document(doc_id: int, version: int, chunks: Optional[List[Document]] = None) -> None:
     async with _index_semaphore:
+        cancel = threading.Event()
         async with AsyncSessionLocal() as db:          # 独立会话
             doc = await crud.get_kb_document_by_id(db, doc_id)
             if doc is None:                            # 入库期间已被删除
@@ -2049,38 +2072,44 @@ async def _index_document(doc_id: int, chunks: Optional[List[Document]] = None) 
             try:
                 if chunks is None:                     # 重新入库：从原文件重新提取
                     chunks = await anyio.to_thread.run_sync(load_chunks, ...)
-                await anyio.to_thread.run_sync(write_chunks, chunks, doc.id)
+                with anyio.fail_after(KB_INDEX_TIMEOUT):
+                    await anyio.to_thread.run_sync(
+                        partial(write_chunks, chunks, doc.id, version, cancel=cancel),
+                        abandon_on_cancel=True)
             except Exception as exc:
-                error = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else "入库失败，请查看后端日志"
-                await anyio.to_thread.run_sync(_delete_chunks_quietly, doc.id)
-                await crud.set_ingest_result(db, doc.id, ingested=False, error=error[:500])
+                cancel.set()                           # 通知线程停止，它退出前会自己清理
+                await _quietly(delete_version_chunks, doc.id, version)
+                await crud.finish_ingest(db, doc.id, version, error=...)
                 await db.commit()
                 return
-            updated = await crud.set_ingest_result(db, doc.id, ingested=True, error=None)
+            await _quietly(delete_stale_chunks, doc.id, chunk_ids(doc.id, version, len(chunks)))
+            updated = await crud.finish_ingest(db, doc.id, version, chunk_count=len(chunks))
             await db.commit()
-            if not updated:                            # 记录已不在，清掉刚写入的片段
-                await anyio.to_thread.run_sync(_delete_chunks_quietly, doc.id)
+        if not updated:                                # 记录已不在，清掉这次写的片段
+            await _quietly(delete_version_chunks, doc.id, version)
 ```
 
-- **重新入库不先删旧片段**：接口只把记录标记为"入库中"并立即返回，后台用 upsert 覆盖、写完再清理残留。入库期间旧片段仍可检索；入库中的记录拒绝重复触发（400）；
+- **批量入库逐个兜底**：`_index_documents` 逐个调用 `_index_document`，每个都包在 `try/except` 里——回写状态时数据库出错只影响这一份，后面的资料照常入库；
+- **触发重新入库用条件更新**：接口先 `get_kb_document_by_id` 做 404 和分类权限检查，再用 `begin_reingest` 抢"入库中"的名额（见 CRUD 层），抢不到返回 400；
+- **重新入库不先删旧片段**：接口只把记录标记为"入库中"并立即返回，后台写的是新版本，写完再清理旧版本。入库期间和重新入库失败后，旧片段都仍可检索；
 - **删除可以在入库过程中进行**：先删向量、再删记录、最后删文件；后台任务结束时发现记录不在了会自己收尾；
-- **启动恢复**：`main.py` 的 `lifespan` 调用 `recover_interrupted_documents()`。开发时 `--reload` 存盘即重启、发版也会重启，正在进行的入库任务随进程消失，记录会永远停在"入库中"（而且没法再点"重新入库"）。启动时统一标记为"入库中断"并清理残留片段；恢复失败只记日志，不影响服务启动；
-- **问答（`routers/kbAsk.py`）**：校验问题（非空、不超过 500 字、分类合法、已配置模型密钥）→ `search_docs` 检索 → 检索本身出错时如实返回 500，不让模型在没有资料的情况下凭空作答 → 没有片段则直接回复"资料库中暂未检索到与问题相关的内容，请先上传相关资料。"（不调模型）→ 有片段则把每段连同出处拼进提示词 → `ChatOpenAI.ainvoke`（`temperature=0.3`，客户端同样进程内复用）。提示词要求模型"按片段开头标注的出处"引用，`sources` 按片段出现顺序去重后返回。
+- **启动续跑**：`main.py` 的 `lifespan` 调用 `recover_interrupted_documents()`。开发时 `--reload` 存盘即重启、发版也会重启，正在进行的入库任务随进程消失。入库是幂等的，所以启动时直接重新排队（换一个新版本号）；只有自动重试超过 `KB_MAX_AUTO_RESUME_ATTEMPTS`（默认 3）次的才标记为"入库中断，请重新入库"，上限是为了防止某份资料每次启动都把进程打崩。恢复失败只记日志，不影响服务启动；
+- **问答（`routers/kbAsk.py`）**：限流（同一 IP 每分钟 20 次，复用 `utils/rate_limit.py`）→ 校验问题（非空、不超过 500 字、分类合法且有该分类的读权限、已配置模型密钥）→ `search_docs` 检索 → 检索本身出错时如实返回 500，不让模型在没有资料的情况下凭空作答 → 没有片段则直接回复"资料库中暂未检索到与问题相关的内容，请先上传相关资料。"（不调模型）→ 有片段则把每段连同出处拼进提示词 → `ChatOpenAI.ainvoke`（`temperature=0.3`，客户端同样进程内复用）。提示词要求模型"按片段开头标注的出处"引用，`sources` 按片段出现顺序去重后返回。
 
 ### 7. 前端思路（`frontend/src/pages/knowledgeBase/index.tsx`）
 
 - **错误提示读 `message`**：后端错误信封是 `{code, message, data}`，没有 `detail` 字段；读 `detail` 的结果永远是 `undefined`，用户只能看到兜底文案；
-- **状态列**：`ingest_status` 映射为 已入库 / 入库中 / 失败三个 `Tag`，失败时用 `Tooltip` 显示 `ingest_error`；入库中的资料禁用"重新入库"；
-- **轮询**：`waitUntilIndexed(ids, cat)` 每 2 秒拉一次列表，直到关注的记录都不再是"入库中"（或超过 10 分钟），再由 `notifyIndexResult` 统一提示成功和失败；
-- 两个细节：轮询走不触发 loading、不重置分页的 `fetchRows`；用 `categoryRef` 记录用户当前所在的分类，轮询结果只在与它一致时才写进表格——否则用户切到另一个分类后，会被旧分类的轮询结果刷掉。
+- **状态列**：`ingest_status` 映射为 已入库 / 入库中 / 更新失败 / 失败 四个 `Tag`，后两种用 `Tooltip` 显示 `ingest_error`；入库中的资料禁用"重新入库"；
+- **轮询由状态驱动**：只要表格里有"入库中"的资料，或还有上传 / 重新入库的结果没等到，就每 2 秒拉一次列表（页面切到后台时暂停）。所以上传请求一返回就解锁按钮，不用等后台入库跑完才能传下一批；刷新页面后"入库中"的行也会自己刷新。`notifyFinished` 把等到的结果统一提示：成功、失败（带原因）、等了超过 12 分钟仍在入库中；
+- 三个细节：轮询走不触发 loading、不重置分页的 `refreshRows`，删除资料后也停留在当前页；用 `categoryRef` 记录用户当前所在的分类，列表结果只在与它一致时才写进表格——否则用户切到另一个分类后，会被旧分类的轮询结果刷掉；组件卸载后停止轮询、不再弹提示。切换分类时会清掉上一个分类的问答结果。
 
 ### 8. 与其他模块的关系
 
 - **Chroma**：与陪玩师检索共用同一个服务（`:8002`），但用独立集合 `KB_COLLECTION`（`kb_docs`），互不影响。两者共用 `.env` 的 `EMBEDDING_*` 配置，`rag_service.py` 里另有一份功能相同的 Embedding 客户端代码（`_embeddings()`），尚未合并；
 - **AI 助手（`services/rag_service.py`）**：项目里有两条 RAG 链路。陪玩师资料由脚本离线向量化，经 MCP 工具供 agent 调用；资料库由管理员上传、后台自动入库，供 `/api/kb/ask` 直接检索；
-- **user / RBAC**：上传、重新入库、删除用 `require_role("admin")`；列表、预览、问答只要登录；
+- **user / RBAC**：权限码在 `utils/permissions.py`——`kb:read`（游戏资料的列表、预览、问答）、`kb:read:companion`（陪玩师资料）、`kb:manage`（上传、重新入库、删除，另需所操作分类的读权限）。新增权限码后要重新执行 `scripts/init_rbac.py`（它会重置四个预设角色的权限绑定），或在角色管理里手动勾选；在这之前只有已授权的角色能打开资料库；
 - **main.py**：`lifespan` 启动时调用本模块的恢复函数；
-- **rebuild_kb_index 脚本**：读出所有"已入库"的资料记录，调用 `rebuild_collection`——先写入临时集合 `kb_docs_rebuild`，全部成功后删除原集合并把临时集合改名为 `kb_docs`；任一资料失败则删除临时集合、原集合保持不变。
+- **rebuild_kb_index 脚本**：读出所有"已入库"的资料记录，调用 `rebuild_collection`——先写入临时集合 `kb_docs_rebuild`，全部成功后删除原集合并把临时集合改名为 `kb_docs`；任一资料失败则删除临时集合、原集合保持不变。没有已入库资料时直接删除集合，把残留片段清掉。加 `--check` 只对账不重建：列出片段数与记录不符的资料、没有记录的孤儿片段、磁盘上的孤儿文件和丢失的原文件。
 
 ### 9. 请求全流程
 
@@ -2088,28 +2117,29 @@ async def _index_document(doc_id: int, chunks: Optional[List[Document]] = None) 
 
 ```
 POST /api/documents（multipart：files + category）
-→ require_role("admin")
+→ require_permission("kb:manage") + 分类读权限
 → 同步段（逐个文件）：
-    校验文件名 / 扩展名 / 重名
-    → anyio.open_file 异步写盘
-    → create_kb_document（flush 取 ID，ingested=False）
+    校验文件名 / 扩展名 / 重名 / 单批不超过 20 个
+    → anyio.open_file 异步写盘（同时计算 SHA-256，按内容查重）
+    → create_kb_document（flush 取 ID，ingesting=True，版本 1）
     → 线程池 load_chunks：提取文本 → 切分
     （任一步失败 → _discard_upload：回滚 + 按 ID 删除记录 + 删文件 → 400）
 → db.commit()（记录落库，状态=入库中）
 → 响应 200，记录为“入库中”
 → BackgroundTasks：_index_documents
-    → _index_document（独立会话，Semaphore 限流）
-    → 线程池 write_chunks：并发 Embedding + upsert → 清理旧片段
-    → set_ingest_result：ingested=True（条件更新）
+    → _index_document（独立会话，Semaphore 限流，fail_after 限时）
+    → 线程池 write_chunks：并发 Embedding + 写入新版本（失败则清理本次片段）
+    → delete_stale_chunks：清理旧版本
+    → finish_ingest：按版本号条件回写（ingested=True、chunk_count）
 ```
 
 **② 资料问答**
 
 ```
 POST /api/kb/ask
-→ get_current_user
-→ router：问题非空 / 不超过 500 字 / 分类合法 → 已配置 LLM_API_KEY
-→ search_docs（线程池）：Embedding 问题 → Chroma 查询（按 category 过滤，取 KB_TOP_K 个）→ 相似度阈值
+→ 限流（同一 IP 每分钟 20 次）→ get_current_user
+→ router：问题非空 / 不超过 500 字 / 分类合法且有读权限 → 已配置 LLM_API_KEY
+→ search_docs（线程池，限时 KB_SEARCH_TIMEOUT）：Embedding 问题 → Chroma 查询（按 category 过滤，取 KB_TOP_K 个）→ 相似度阈值
    （检索本身出错 → 500，不让模型在没有资料时作答）
 → 无片段：直接返回固定文案“资料库中暂未检索到相关内容”，不调用模型
 → 有片段：_build_context（每段带出处）→ ChatOpenAI.ainvoke
@@ -2119,12 +2149,14 @@ POST /api/kb/ask
 ### 10. 已知注意点
 
 - **`kb_documents` 是 MyISAM，没有事务**：迁移没有指定引擎，沿用服务器默认。本模块不依赖事务——撤销靠显式删除，状态回写是单条 `UPDATE`，两种引擎下都正确。但项目里其他经 Alembic 建立的表（`booking`、`pay_order`、`article` 等）同样是 MyISAM，那些模块里如果有多步写入靠 `rollback()` 保证一致，需要单独检查。想让回滚真正生效可以把表转成 InnoDB：`ALTER TABLE kb_documents ENGINE = InnoDB;`；
-- **`BackgroundTasks` 不是任务队列**：任务在发出响应的同一个进程里执行，没有持久化和重试，进程一重启就丢——所以才需要"启动恢复"。入库量变大（资料多、Embedding 慢）时，应换成独立的任务队列（如 Celery、ARQ）；
-- **MySQL 与 Chroma 之间没有事务**：一致性靠"状态字段 + 条件回写 + 启动恢复"收敛。仍有极小的窗口（例如进程恰好在删除记录与后台任务清理之间崩溃）会留下没有记录的向量，用重建脚本清理；
+- **`BackgroundTasks` 不是任务队列**：任务在发出响应的同一个进程里执行，没有持久化和重试，进程一重启就丢——所以才需要"启动续跑"。入库量变大（资料多、Embedding 慢）时，应换成独立的任务队列（如 Celery、ARQ）；
+- **MySQL 与 Chroma 之间没有事务**：一致性靠"状态字段 + 条件回写 + 启动续跑"收敛。仍有极小的窗口（例如进程恰好在删除记录与后台任务清理之间崩溃）会留下没有记录的向量，用重建脚本清理；
 - **相关性阈值需要按真实数据校准**：0.45 是经验起始值，不是实测结果。阈值过高会把相关的问题判成"未检索到"；设为 `0` 即关闭过滤；
 - **`kb_docs` 建库早于这次改造，度量仍是 L2**：需要执行一次重建脚本才是 cosine，在那之前阈值不生效；
 - **重建脚本执行期间要停主服务**（或确保没人访问资料库接口）：脚本会先删除原集合、再给临时集合改名。主服务若恰好在中间处理了一次请求，会自动新建一个空的 `kb_docs`，脚本就在最后一步改名失败；
-- **多进程部署时启动恢复会误判**：别的进程正在入库的资料会被标记为"入库中断"。对方完成时发现状态不是"入库中"，会清理自己写的片段，不会留下脏数据，但那次入库要重做。单进程（当前的 `--reload` 方式）没有这个问题；
+- **多进程部署时启动续跑会打断别的进程**：别的进程正在入库的资料会被当作中断，由新启动的进程换一个版本重新入库。对方完成时发现版本已被取代，会清理自己写的片段，不会留下脏数据，但做了重复的工作。单进程（当前的 `--reload` 方式）没有这个问题；
+- **旧资料没有 `content_hash` 和 `chunk_count`**：改造前上传的记录这两列是空的，不参与内容去重，`--check` 也无法比对它们的片段数；重新入库一次就会补上。旧片段用的是不带版本号的 ID，下次入库成功时会被当作旧版本清理；
+- **`.env` 里留空等于没配**：资料库的环境变量按"空值回退默认值"读取，`CHROMA_PORT=` 这种空值不会再导致启动崩溃。可调项（切分、召回、超时、重试）都列在 `.env.example` 里；
 - **HNSW 是近似检索**：向量彼此几乎完全相同（例如同一段文字重复几百遍）且占比很高时，索引的近邻图可能不连通，导致其他资料检索不到——测试中用重复文本复现过，真实资料的相似度一般到不了这个程度。入库正常却搜不到某份资料时可以先怀疑这一点，去掉或拆分重复内容过多的资料后重新入库；
 - **扫描版 PDF 没有文字层**，只能提取到空内容并报"未能抽取到文本"；没有接 OCR；
 - **预览与入库的文本一致，但与原始文件的排版不同**：DOCX 显示为带 `#` 和 Markdown 表格的文本，PDF 页与页之间空一行。
@@ -2150,17 +2182,19 @@ POST /api/kb/ask
 | `write_chunks` | `pool.submit(fn, *args)` → `future.result()` | **线程池与 Future**：`submit` 立刻返回 Future；`result()` 等待结果，线程里抛的异常会在这里重新抛出 |
 | 同上 | `pool.shutdown(wait=True, cancel_futures=True)` | **优雅收尾**：等已开始的批结束，取消还在排队的批 |
 | `routers/document.py` | `asyncio.Semaphore(2)` + `async with _index_semaphore` | **信号量限流**：同时进入临界区的协程数有上限，这里是限制同时进行的入库任务 |
-| `crud/kbDocument.py` `set_ingest_result` | `update(...).where(...)` + `result.rowcount` | **条件更新**：把前置条件写进 `WHERE`，用影响行数判断是否生效，相当于一次轻量的乐观锁 |
+| `routers/document.py` `_index_document` | `anyio.fail_after(秒数)` + `run_sync(..., abandon_on_cancel=True)` | **带超时地等待线程**：到点后不再等线程结束，先释放信号量、回写状态；`cancel` 事件负责让线程自己收尾 |
+| `crud/kbDocument.py` `begin_reingest` / `finish_ingest` | `update(...).where(...)` + `result.rowcount` | **条件更新**：把前置条件写进 `WHERE`，用影响行数判断是否生效，相当于一次轻量的乐观锁 |
 | `services/doc_rag_service.py` | `class DocumentError(ValueError)` + `except DocumentError: raise` | **自定义异常划定边界**：只放行"自己故意抛的、文案能给用户看"的错误。`UnicodeDecodeError` 也是 `ValueError` 的子类，直接 `except ValueError` 会把它误放行 |
 | `_detect_encoding` | `data.decode("utf-8-sig")`、`charset_normalizer.from_bytes(data).best()` | **字节与字符串**：文件读出来是 bytes，先识别编码再传给 `TextLoader`；`utf-8-sig` 自动去掉 BOM |
 | `_rerank_documents` | `httpx.post(..., "/rerank")` + `sorted(zip(candidates, relevance), reverse=True)` | **检索精排**：候选与分数 zip 后按分数重排；调用失败返回 None 由调用方回退 |
 | `_split_markdown_sections` | `re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")`、`match(line).group(1)` | **正则分组**：括号捕获分组，`group(n)` 取第 n 组；`^…$` 锚定整行 |
 | `models/kbDocument.py` | `@property def ingest_status(self)` | **计算属性**：派生状态不落库，读取时按已有字段计算 |
-| `crud/kbDocument.py` `document_path` | `(KB_DIR / rel_path).resolve()` + `path.is_relative_to(KB_DIR.resolve())` | **路径边界检查**：`resolve()` 展开 `..` 和符号链接之后再判断是否仍在目录内；直接判断字符串前缀会被 `../` 绕过 |
+| `services/doc_rag_service.py` `document_path` | `(KB_DIR / rel_path).resolve()` + `path.is_relative_to(KB_DIR.resolve())` | **路径边界检查**：`resolve()` 展开 `..` 和符号链接之后再判断是否仍在目录内；直接判断字符串前缀会被 `../` 绕过 |
 | `routers/kbAsk.py` `ask` | `list(dict.fromkeys(values))` | **保序去重**：`dict` 的键不重复且保留插入顺序，转回 list 就是去重后的原顺序（换成 `set` 会打乱顺序） |
 | `routers/document.py` `_index_document` | `error[:500]` | **切片截断**：写入前限制长度，避免超过列宽 `VARCHAR(500)` 被数据库拒绝 |
 | 同上 `_discard_upload` | `path.unlink(missing_ok=True)` | **删除文件**：`missing_ok=True` 表示文件本来就不存在也不报错，撤销逻辑不必先判断再删 |
-| `services/doc_rag_service.py` `write_chunks` | `[f"kb-doc-{doc_id}-chunk-{i}" for i in range(n)]` | **列表推导式 + f-string**：按位置批量生成确定性 ID |
+| `services/doc_rag_service.py` `chunk_ids` | `[f"kb-doc-{doc_id}-v{version}-chunk-{i}" for i in range(n)]` | **列表推导式 + f-string**：按位置批量生成带版本号的确定性 ID |
+| `routers/document.py` `_save_upload` | `hashlib.sha256()` + `digest.update(chunk)` | **流式哈希**：边写盘边算摘要，不用把文件再读一遍 |
 
 **向量库（Chroma）概念**
 
@@ -2175,7 +2209,7 @@ POST /api/kb/ask
 **建议读码顺序**
 
 1. `models/kbDocument.py` + `schemas/kbDocument.py`——先看入库状态是怎么表达的；
-2. `crud/kbDocument.py`——重点看 `set_ingest_result` 的条件更新；
+2. `crud/kbDocument.py`——重点看 `begin_reingest` / `finish_ingest` 的条件更新；
 3. `services/doc_rag_service.py`——顺着 `load_chunks` → `write_chunks` → `_search_docs_sync` 读一遍数据流；
 4. `routers/document.py`——看上传的两段式和后台任务；
 5. `routers/kbAsk.py` + 前端页面——把问答和轮询串起来。
