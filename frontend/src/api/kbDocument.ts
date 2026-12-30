@@ -1,3 +1,5 @@
+import { baseUrl } from "@/config/common";
+import { getAccessToken } from "@/utils/auth";
 import { ContentType, del, get, post } from "@/utils/http";
 
 // 资料分类：game 游戏资料 / companion 陪玩师资料
@@ -87,3 +89,52 @@ export const askKb = (question: string, category: KbCategory) =>
     data: { question, category },
     config: { timeout: 0 },
   }) as Promise<{ code: number; message: string; data: KbAskResult }>;
+
+// 资料问答流式版：SSE 依次推送 sources / delta / done / error
+export const askKbStream = async (
+  question: string,
+  category: KbCategory,
+  handlers: {
+    onSources: (sources: string[]) => void;
+    onDelta: (text: string) => void;
+  }
+): Promise<void> => {
+  const token = getAccessToken();
+  const response = await fetch(`${baseUrl()}/api/kb/ask/stream`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({ question, category }),
+  });
+  if (!response.ok || !response.body) {
+    const body = await response.json().catch(() => null);
+    throw new Error(body?.message || "问答失败");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const handleEvent = (raw: string) => {
+    const line = raw.split("\n").find((l) => l.startsWith("data: "));
+    if (!line) return;
+    const event = JSON.parse(line.slice(6));
+    if (event.type === "sources") handlers.onSources(event.sources);
+    else if (event.type === "delta") handlers.onDelta(event.text);
+    else if (event.type === "error")
+      throw new Error(event.message || "问答失败");
+  };
+
+  let done = false;
+  while (!done) {
+    const result = await reader.read();
+    done = Boolean(result.done);
+    if (done) break;
+    buffer += decoder.decode(result.value, { stream: true });
+    const events = buffer.split("\n\n");
+    buffer = events.pop() || "";
+    for (const raw of events) handleEvent(raw);
+  }
+  if (buffer.trim()) handleEvent(buffer);
+};

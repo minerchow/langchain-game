@@ -19,9 +19,11 @@ from langchain_core.documents import Document
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config.db_conf import AsyncSessionLocal, get_db
+from crud import kbConflict as crud_conflict
 from crud import kbDocument as crud
 from models.user import User
-from schemas.kbDocument import KbDocumentPreviewResponse, KbDocumentResponse
+from schemas.kbConflict import KbConflictCreate
+from schemas.kbDocument import KbDocumentPreviewResponse, KbDocumentResponse, KbDocumentUpdate
 from services.doc_rag_service import (
     DOC_EXTS,
     KB_CATEGORIES,
@@ -31,6 +33,7 @@ from services.doc_rag_service import (
     KB_PREVIEW_MAX_CHARS,
     MAX_FILES_PER_BATCH,
     MAX_FILE_SIZE,
+    DocSignal,
     DocumentError,
     chunk_ids,
     delete_by_doc_id,
@@ -40,6 +43,11 @@ from services.doc_rag_service import (
     extract_document_text,
     load_chunks,
     write_chunks,
+)
+from services.kb_conflict_service import (
+    KB_CONFLICT_CHECK_TIMEOUT,
+    conflict_check_enabled,
+    detect_conflicts,
 )
 from utils.auth import get_current_user
 from utils.permissions import KB_MANAGE, KB_READ, KB_READ_COMPANION, check_kb_category, require_permission
@@ -112,6 +120,35 @@ async def _discard_upload(db: AsyncSession, row_ids: List[int], paths: List[Path
             pass
 
 
+async def _check_conflicts_after_ingest(doc_id: int, category: str) -> None:
+    """入库成功后检测与启用资料的疑似冲突（独立会话、限时、异常隔离）。"""
+    if not conflict_check_enabled():
+        return
+    try:
+        with anyio.fail_after(KB_CONFLICT_CHECK_TIMEOUT):
+            async with AsyncSessionLocal() as db:
+                active = await crud.list_active_kb_documents(db, category)
+                # 排除自身：只和库内其他启用资料比对，优先级/上传时间同样以 DB 为准
+                signals = {
+                    str(row.id): DocSignal(
+                        doc_id=str(row.id),
+                        priority=row.priority,
+                        uploaded_at=row.created_at.strftime("%Y-%m-%d") if row.created_at else "",
+                    )
+                    for row in active if row.id != doc_id
+                }
+                if not signals:
+                    return
+                pairs = await anyio.to_thread.run_sync(detect_conflicts, doc_id, category, signals)
+                for pair in pairs:
+                    await crud_conflict.create_kb_conflict(db, KbConflictCreate(**pair))
+                if pairs:
+                    await db.commit()
+                    logger.info("入库后冲突检测完成，doc_id=%s 新增 %s 条冲突记录", doc_id, len(pairs))
+    except Exception:
+        logger.exception("入库后冲突检测失败，doc_id=%s", doc_id)
+
+
 async def _index_document(doc_id: int, version: int, chunks: Optional[List[Document]] = None) -> None:
     """后台入库单个文档并回写结果；使用独立会话，不依赖已经结束的请求。
 
@@ -155,6 +192,8 @@ async def _index_document(doc_id: int, version: int, chunks: Optional[List[Docum
         if not updated:
             # 记录已删除，或已被新的入库取代：清掉这次写入的片段
             await _quietly(delete_version_chunks, doc.id, version)
+        else:
+            await _check_conflicts_after_ingest(doc.id, doc.category)
 
 
 async def _index_documents(pending: List[Tuple[int, int, List[Document]]]) -> None:
@@ -286,6 +325,32 @@ async def upload_documents(
 
     background_tasks.add_task(_index_documents, pending)
     return success_response(message="上传成功，正在后台入库", data=[_serialize(row) for row in rows])
+
+
+@router.patch("/{doc_id}")
+async def update_document(
+    doc_id: int,
+    body: KbDocumentUpdate,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require_permission(KB_MANAGE)),
+):
+    """更新资料治理字段：启用/作废、优先级、替代资料。
+
+    作废时自动把涉及该资料的待处理冲突标记为已处理，避免管理员重复核查。
+    """
+    doc = await _get_doc_or_404(db, doc_id)
+    check_kb_category(user, doc.category)
+    if body.priority is not None and body.priority not in (0, 1, 2):
+        raise HTTPException(status_code=400, detail="优先级只能是 0（普通）/ 1（重要）/ 2（权威）")
+    if body.superseded_by is not None:
+        if body.superseded_by == doc_id:
+            raise HTTPException(status_code=400, detail="替代资料不能是自身")
+        if not await crud.get_kb_document_by_id(db, body.superseded_by):
+            raise HTTPException(status_code=400, detail="替代资料不存在")
+    updated = await crud.update_kb_document(db, doc, body)
+    if body.is_active is False:
+        await crud_conflict.resolve_conflicts_by_doc(db, doc.id)
+    return success_response(message="更新成功", data=_serialize(updated))
 
 
 @router.get("/{doc_id}/preview")

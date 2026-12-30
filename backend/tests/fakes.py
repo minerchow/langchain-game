@@ -48,3 +48,10 @@ class FakeSession:
 
     async def commit(self):
         pass
+
+    async def scalars(self, statement):
+        """供入库后冲突检测读取启用资料时返回空列表；不连数据库。"""
+        class _Empty:
+            def all(self):
+                return []
+        return _Empty()

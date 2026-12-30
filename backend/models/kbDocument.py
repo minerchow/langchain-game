@@ -65,6 +65,20 @@ class KbDocument(Base):
     content_hash: Mapped[Optional[str]] = mapped_column(
         String(64), nullable=True, comment="文件内容的 SHA-256，用于内容去重"
     )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="1",
+        comment="是否启用；未启用/已作废的资料不参与检索与冲突检测",
+    )
+    priority: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0",
+        comment="资料优先级：0 普通 / 1 重要 / 2 权威，越大越优先",
+    )
+    superseded_by: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True, comment="被哪份资料替代（仅记录，无外键）"
+    )
+
+    def __repr__(self):
+        return f"<KbDocument(id={self.id}, original_name='{self.original_name}', is_active={self.is_active}, priority={self.priority})>"
 
     @property
     def ingest_status(self) -> str:

@@ -16,10 +16,21 @@ class KbDocumentResponse(BaseModel):
     ingest_status: str  # 入库状态：indexing 入库中 / ready 已入库 / stale 已入库但最近一次重新入库失败 / failed 入库失败
     ingest_error: Optional[str] = None  # 最近一次入库失败的原因，没有失败的入库时为空
     chunk_count: Optional[int] = None  # 最近一次成功入库写入的片段数
+    is_active: bool = True  # 是否启用；作废资料不参与检索与冲突检测
+    priority: int = 0      # 资料优先级：0 普通 / 1 重要 / 2 权威
+    superseded_by: Optional[int] = None  # 被哪份资料替代（仅记录，无外键）
     created_at: Optional[datetime] = None
 
     # 列表和上传服务返回 ORM 记录时，允许直接读取模型属性。
     model_config = ConfigDict(from_attributes=True)
+
+
+class KbDocumentUpdate(BaseModel):
+    """资料治理字段的局部更新；字段全 Optional，局部更新由 exclude_unset 控制。"""
+
+    is_active: Optional[bool] = None
+    priority: Optional[int] = None  # 校验 0/1/2 在路由层做，以便返回明确的提示
+    superseded_by: Optional[int] = None
 
 
 class KbDocumentPreviewResponse(BaseModel):

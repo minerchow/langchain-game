@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from routers import user_router, health_router, article_router, role_router, menu_router, game_category_router, service_item_router, companion_router, banner_router, upload_router, front_game_router, booking_router, booking_slot_router, order_router, ai_router, document_router, kb_router
+from routers import user_router, health_router, article_router, role_router, menu_router, game_category_router, service_item_router, companion_router, banner_router, upload_router, front_game_router, booking_router, booking_slot_router, order_router, ai_router, chat_router, document_router, kb_router, kb_conflict_router
 from routers.document import recover_interrupted_documents
 from utils.exception_handlers import register_exception_handlers
 from utils.logger import setup_logging
@@ -62,8 +62,10 @@ app.include_router(booking_router)
 app.include_router(booking_slot_router)
 app.include_router(order_router)
 app.include_router(ai_router)
+app.include_router(chat_router)
 app.include_router(document_router)
 app.include_router(kb_router)
+app.include_router(kb_conflict_router)
 
 # 上传文件静态访问：/uploads/{年月}/{uuid}.ext，目录需在挂载前存在
 from routers.upload import get_upload_root

@@ -13,6 +13,8 @@ from .companionService import CompanionService
 from .booking import Booking
 from .order import Order, Payment
 from .kbDocument import KbDocument
+from .kbConflict import KbConflict
+from .chat import ChatConversation, ChatMessage
 
 
 __all__ = [
@@ -22,6 +24,7 @@ __all__ = [
     "Companion", "CompanionGame", "CompanionService",
     "Booking",
     "Order", "Payment",
-    "KbDocument",
+    "KbDocument", "KbConflict",
+    "ChatConversation", "ChatMessage",
     "role_permission", "user_role",
 ]

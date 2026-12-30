@@ -96,8 +96,8 @@ MySQL（kb_documents 表）          ChromaDB（kb_docs 集合）
 这是核心问题，答案由四层机制共同保证：
 
 1. **物理隔离**：向量集合 `kb_docs` 里**只有**上传文档的切片，没有任何其他语料。模型看到的上下文只能来自这里。
-2. **分类过滤**：`similarity_search_with_score(question, k=3, filter={"category": category})`，检索时按 metadata 过滤，游戏问答不会查到陪玩师资料。
-3. **相似度阈值**：cosine 集合的 `distance = 1 - similarity`，换算后 `score < 0.45` 的片段直接丢弃（l2 无法换算则不过滤，所以建库时强制 cosine）。`KB_TOP_K=3` 控制上下文长度。
+2. **分类 + 启用资料过滤**：`similarity_search_with_score` 的 filter 用 `{"$and": [{"category": {"$eq": category}}, {"doc_id": {"$in": active_ids}}]}`（无 category 时只留 `doc_id $in`）。`active_ids` 来自数据库里 `is_active=True` 的资料，作废资料在检索前就被排除；没有任何启用资料时直接返回空，不查向量库。游戏问答也不会查到陪玩师资料。
+3. **相似度阈值与优先级加权**：cosine 集合的 `distance = 1 - similarity`，换算后 `score < KB_MIN_SIMILARITY`（0.45）的片段直接丢弃（l2 无法换算则不过滤，所以建库时强制 cosine）；存活候选按 `rank_score = relevance + KB_PRIORITY_BONUS * priority`（默认 0.1）排序后取 `KB_TOP_K=3`。`priority` 来自 DB，不写进向量片段 metadata，改优先级或作废资料无需重新入库。
 4. **零检索→零回答**（最重要）：`routers/kbAsk.py:91-102`，检索失败时**报 500 错误**；检索成功但无片段时，直接返回固定文案“资料库中暂未检索到…”，**根本不调用 LLM**。从流水线上杜绝了“没有上下文时模型凭空编造”。
 
 检索结果经 `anyio.to_thread.run_sync` 异步包装（Chroma 调用是同步阻塞的，不能直接在 async 路由里调用）。
@@ -113,14 +113,25 @@ MySQL（kb_documents 表）          ChromaDB（kb_docs 集合）
 - 回答时在相应内容后标明出处，写法与片段开头标注的来源保持一致。
 - 若片段中没有问题所需的明确答案，直接说明资料中未找到相关内容。
 - 与资料无关的闲聊，简单回应并把话题引回资料问答。
+1. 若不同资料对同一问题说法不一致：以优先级更高的资料为准；优先级相同则以上传时间更晚的为准，并说明采用了哪份资料（优先级由管理员设定，不要自行推断）。
+2. 若优先级与上传时间都相同仍存在冲突：不要擅自调和或编造一致结论，分条列出各来源说法并标注出处，提示用户资料存在冲突。
+3. 没有冲突时正常回答，仍须标注出处。
 ```
 
 配套机制：
-- `_build_context` 把每个片段拼成 `（来源：文件名（章节/页码））\n{内容}` —— **出处标签直接写进上下文**，模型只需“按标签引用”，`_chunk_location` 把 section 和 page 拼成可读出处（如“角色技能，第 3 页”）
+- `_build_context` 把每个片段拼成 `（来源：文件名（章节/页码）｜上传：YYYY-MM-DD｜优先级：普通/重要/权威）\n{内容}` —— **出处与裁决信号直接写进上下文**，`uploaded_at` 取数据库的 `created_at`（北京时间），`priority` 由管理员通过 `PATCH /api/documents/{doc_id}` 设定；`_chunk_location` 把 section 和 page 拼成可读出处（如“角色技能，第 3 页”）
 - 校验问题（非空、≤500 字）、category 合法性、`LLM_API_KEY` 已配置
 - `ChatOpenAI(temperature=0.3)` 低温抑制发散；`sources` 字段把检索到的来源去重后随回答一起返给前端展示引用
 
 **注意这个模块的 RAG 是“检索→拼 prompt→单次调用”的标准模式**，没有用 Agent/工具循环，简单可控，是入门 RAG 的正确姿势。
+
+### 7.1 冲突治理：多份资料说法不一致时怎么办
+
+同一分类下多份上传资料可能对同一问题给出不同内容，治理分三段闭环：
+
+1. **检索前排除、检索时加权**：`KbDocument` 的 `is_active`（默认 True）、`priority`（0 普通 / 1 重要 / 2 权威）、`superseded_by`（被谁替代，仅追溯指针、无外键）只存 DB。`kbAsk.ask` 先读启用资料构造 `DocSignal`，`_search_docs_sync` 用 `doc_id $in` 排除作废资料，并把 `KB_PRIORITY_BONUS * priority` 加到排序分上。这样旧资料无需重新入库即可生效，改优先级也不会让向量元数据过期。
+2. **回答时按确定规则裁决**：提示词先按“优先级高 > 上传时间晚”裁决并说明采用了哪份；两者都相同仍冲突时，要求模型分条并列各来源说法并标注出处，**不擅自调和或编造一致结论**。
+3. **入库后自动发现**：`routers/document.py` 的 `_index_document` 成功回写后，best-effort 触发 `services/kb_conflict_service.py`：对每份新资料片段（最多 `KB_CONFLICT_MAX_PAIRS` 个）做 `similarity_search_with_score(k=2)`，与同分类、启用、非自身的片段按 `KB_CONFLICT_SIMILARITY`（默认 0.8）筛出候选并按 `(doc_b_id, chunk_b_index)` 去重，再让 `temperature=0` 的模型只输出 `{"conflict": true/false, "reason": "..."}`，确认冲突写入软删除表 `kb_conflicts`。任何异常或缺少 LLM 密钥只记日志，不影响入库；可用 `KB_CONFLICT_CHECK=0` 关闭。管理员通过 `GET /api/kb-conflicts`（按 `status` / `doc_id` 过滤）查看、`POST /{id}/resolve` 处理，或用 `PATCH /api/documents/{doc_id}` 作废资料（自动把相关待处理冲突标为已处理并注明“资料已作废”）。
 
 ---
 

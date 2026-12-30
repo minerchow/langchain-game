@@ -14,6 +14,7 @@ import os
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -73,6 +74,8 @@ KB_MAX_CHUNKS = int(_env("KB_MAX_CHUNKS", "5000"))
 # 检索：最多取回的片段数，以及 cosine 相似度低于多少视为不相关
 KB_TOP_K = int(_env("KB_TOP_K", "3"))
 KB_MIN_SIMILARITY = float(_env("KB_MIN_SIMILARITY", "0.45"))
+# 排序加权：每级优先级（0 普通 / 1 重要 / 2 权威）给相关性分数加的加分
+KB_PRIORITY_BONUS = float(_env("KB_PRIORITY_BONUS", "0.1"))
 
 # 检索侧 rerank：候选召回数、rerank 服务与模型；未配置时回退到向量相似度排序
 RERANK_CANDIDATES = int(_env("RERANK_CANDIDATES", "10"))
@@ -690,21 +693,43 @@ def _rerank_documents(question: str, documents: List[str]) -> Optional[List[floa
         return None
 
 
-def _search_docs_sync(query: str, category: Optional[str] = None) -> Dict[str, Any]:
-    """检索最相近的片段；category 不为空时只在该分类内检索，相似度太低的片段视为不相关。"""
+@dataclass(frozen=True)
+class DocSignal:
+    """检索与提示词使用的资料信号，来自数据库而非向量元数据。"""
+
+    doc_id: str
+    priority: int
+    uploaded_at: str
+
+
+def _search_docs_sync(
+    query: str,
+    category: Optional[str] = None,
+    doc_signals: Optional[Dict[str, DocSignal]] = None,
+) -> Dict[str, Any]:
+    """检索最相近的片段；只查启用资料，按相关性与资料优先级加权排序。
+
+    doc_signals 的键为 doc_id 字符串，携带启用资料的优先级与上传时间；为空时不查向量库。
+    """
     question = query.strip()
     if not question:
         return {"ok": False, "error": "检索问题不能为空", "items": []}
+    doc_signals = doc_signals or {}
+    if not doc_signals:
+        return {"ok": True, "items": [], "message": "没有启用的资料"}
+
+    # 只查启用资料；有 category 时再加分类过滤，避免空 $in
+    where: Dict[str, Any] = {"doc_id": {"$in": list(doc_signals)}}
+    if category:
+        where = {"$and": [{"category": {"$eq": category}}, where]}
 
     # 配置了 rerank 时多召回一些候选，精排后再取 KB_TOP_K
     rerank_on = bool(RERANK_API_KEY and RERANK_BASE_URL and RERANK_MODEL)
     top_k = RERANK_CANDIDATES if rerank_on else KB_TOP_K
     try:
         store = _open_collection()
-        space = _collection_spaces[KB_COLLECTION]  # 刚刚校验过并缓存了结果，不必再请求一次
-        results = store.similarity_search_with_score(
-            question, k=top_k, filter={"category": category} if category else None
-        )
+        space = _collection_spaces.get(KB_COLLECTION, "cosine")  # 刚刚校验过并缓存了结果，不必再请求一次
+        results = store.similarity_search_with_score(question, k=top_k, filter=where)
     except EmbeddingConfigError as exc:
         return {"ok": False, "error": str(exc), "items": []}
     except Exception:
@@ -718,18 +743,24 @@ def _search_docs_sync(query: str, category: Optional[str] = None) -> Dict[str, A
     candidates = []
     for (document, _), score in zip(results, scores):
         content = document.page_content.strip()
-        if not content or (score is not None and score < KB_MIN_SIMILARITY):
+        doc_id = str((document.metadata or {}).get("doc_id", ""))
+        if not content or doc_id not in doc_signals or (score is not None and score < KB_MIN_SIMILARITY):
             continue
         candidates.append((document, content, score))
     if not candidates:
         return {"ok": True, "items": [], "message": "没有检索到资料片段"}
 
-    # rerank 精排：按相关性分数重排，取前 KB_TOP_K；失败则保持原来的向量排序
-    if rerank_on:
-        relevance = _rerank_documents(question, [content for _, content, _ in candidates])
-        if relevance is not None:
-            ranked = sorted(zip(candidates, relevance), key=lambda pair: pair[1], reverse=True)
-            candidates = [candidate for candidate, _ in ranked[:KB_TOP_K]]
+    # rerank 精排：按相关性分数重排；失败则沿用余弦相似度
+    relevance = _rerank_documents(question, [content for _, content, _ in candidates]) if rerank_on else None
+    weighted = []
+    for index, (document, content, score) in enumerate(candidates):
+        rel = relevance[index] if relevance is not None else score
+        if rel is None:
+            rel = 0.0
+        signal = doc_signals[str((document.metadata or {}).get("doc_id", ""))]
+        rank_score = rel + KB_PRIORITY_BONUS * signal.priority
+        weighted.append((document, content, score, rank_score, signal))
+    weighted.sort(key=lambda item: item[3], reverse=True)
 
     return {"ok": True, "items": [
         {
@@ -737,19 +768,28 @@ def _search_docs_sync(query: str, category: Optional[str] = None) -> Dict[str, A
             "source": (document.metadata or {}).get("source", "未知来源"),
             "location": _chunk_location(document.metadata or {}),
             "score": score,
+            "doc_id": signal.doc_id,
+            "priority": signal.priority,
+            "uploaded_at": signal.uploaded_at,
         }
-        for document, content, score in candidates[:KB_TOP_K]
+        for document, content, score, rank_score, signal in weighted[:KB_TOP_K]
     ]}
 
 
-async def search_docs(query: str, category: Optional[str] = None) -> Dict[str, Any]:
+async def search_docs(
+    query: str,
+    category: Optional[str] = None,
+    doc_signals: Optional[Dict[str, DocSignal]] = None,
+) -> Dict[str, Any]:
     """异步包装：chroma/langchain 调用是同步阻塞的，放到线程池执行。
 
     超过 KB_SEARCH_TIMEOUT 秒不再等待（线程在后台自行结束），按检索失败返回。
     """
     try:
         with anyio.fail_after(KB_SEARCH_TIMEOUT):
-            return await anyio.to_thread.run_sync(_search_docs_sync, query, category, abandon_on_cancel=True)
+            return await anyio.to_thread.run_sync(
+                _search_docs_sync, query, category, doc_signals, abandon_on_cancel=True
+            )
     except TimeoutError:
         logger.error("资料检索超过 %s 秒未返回，category=%s query=%r", KB_SEARCH_TIMEOUT, category, query[:50])
         return {"ok": False, "error": "资料检索超时，请稍后重试", "items": []}

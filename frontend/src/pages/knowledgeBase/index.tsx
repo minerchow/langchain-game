@@ -19,7 +19,7 @@ import type { ColumnsType } from "antd/es/table";
 import type { UploadFile } from "antd/es/upload/interface";
 import {
   MAX_FILES_PER_BATCH,
-  askKb,
+  askKbStream,
   deleteKbDocument,
   getKbDocuments,
   previewKbDocument,
@@ -303,17 +303,19 @@ const KnowledgeBase = () => {
     setAnswer("");
     setSources([]);
     try {
-      const res = await askKb(text, askedIn);
-      // 提问期间切换了分类：结果不属于当前分类，不再显示
-      if (categoryRef.current !== askedIn) return;
-      if (res.code === 200) {
-        setAnswer(res.data.answer);
-        setSources(res.data.sources);
-      } else {
-        message.error(res.message || "问答失败");
-      }
+      await askKbStream(text, askedIn, {
+        // 提问期间切换了分类：结果不属于当前分类，不再显示
+        onSources: (items) => {
+          if (categoryRef.current === askedIn) setSources(items);
+        },
+        onDelta: (chunk) => {
+          if (categoryRef.current === askedIn) {
+            setAnswer((prev) => prev + chunk);
+          }
+        },
+      });
     } catch (error: any) {
-      message.error(error?.response?.data?.message || "问答失败");
+      message.error(error?.message || "问答失败");
     } finally {
       setAsking(false);
     }

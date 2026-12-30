@@ -13,7 +13,9 @@ from .booking import router as booking_router
 from .booking import slot_router as booking_slot_router
 from .order import router as order_router
 from .ai import router as ai_router
+from .chat import router as chat_router
 from .document import router as document_router
 from .kbAsk import router as kb_router
+from .kbConflict import router as kb_conflict_router
 
-__all__ = ["user_router", "health_router", "article_router", "role_router", "menu_router", "game_category_router", "service_item_router", "companion_router", "banner_router", "upload_router", "front_game_router", "booking_router", "booking_slot_router", "order_router", "ai_router", "document_router", "kb_router"]
+__all__ = ["user_router", "health_router", "article_router", "role_router", "menu_router", "game_category_router", "service_item_router", "companion_router", "banner_router", "upload_router", "front_game_router", "booking_router", "booking_slot_router", "order_router", "ai_router", "chat_router", "document_router", "kb_router", "kb_conflict_router"]

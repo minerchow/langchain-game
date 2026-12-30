@@ -1903,7 +1903,7 @@ CREATE TABLE `kb_documents` (
 ) ENGINE=MyISAM ...
 ```
 
-`ingest_error` 由迁移 `f4a1c6d2e8b3` 追加，其余入库相关的列由迁移 `a7c3e9f1b5d2` 追加，`game.sql` 快照里都没有。
+`ingest_error` 由迁移 `f4a1c6d2e8b3` 追加，其余入库相关的列由迁移 `a7c3e9f1b5d2` 追加；冲突治理字段（`is_active` / `priority` / `superseded_by`）与 `kb_conflicts` 表由迁移 `1b28a02d5392` 追加，`game.sql` 快照里都没有。
 
 - **表里不存正文和向量**：原文件落在 `data/kb/`，向量在 Chroma，表只管"元数据 + 入库状态"。原文件是唯一能重新生成向量的东西，所以删除资料时三处一起删；
 - **`original_name` 与 `disk_name` 分离**：磁盘文件名用 `uuid4().hex + 扩展名`，重名、中文、非法字符都不会出问题；原名只用于展示和查重；
@@ -1931,9 +1931,10 @@ def ingest_status(self) -> str:
 
 ### 3. Schema 层思路
 
-按用例拆分，没有沿用 `*Base / *Create / *Update` 四段式（本模块没有"编辑资料"这个动作）：
+按用例拆分，没有沿用 `*Base / *Create / *Update` 四段式（上传不需要 Create，治理字段用单独的 `KbDocumentUpdate`）：
 
-- `KbDocumentResponse`：资料记录 + `ingest_status` / `ingest_error` / `chunk_count`，上传结果和列表共用一份。不返回 `disk_name` / `rel_path`：页面用不到，也没必要把服务器上的存储路径暴露出去；
+- `KbDocumentResponse`：资料记录 + `ingest_status` / `ingest_error` / `chunk_count` + 治理字段 `is_active` / `priority` / `superseded_by`，上传结果和列表共用一份（新增字段向后兼容）。不返回 `disk_name` / `rel_path`：页面用不到，也没必要把服务器上的存储路径暴露出去；
+- `KbDocumentUpdate`：治理字段全 Optional，供 `PATCH /api/documents/{doc_id}` 做局部更新；`priority` 只能是 `0` 普通 / `1` 重要 / `2` 权威，`superseded_by` 须为存在的其他资料；
 - `KbDocumentPreviewResponse`：预览文本 + `char_count`（抽取出的总字符数，不是字节数）+ `truncated`（超过 2 万字时只返回开头，此时 `text` 不是全文）；
 - `KbAskRequest{question, category}`：字段类型保持 `str`，"非空 / 长度 / 分类取值"这类带业务含义的校验放在路由里做。原因是**错误信封**：路由里抛 `HTTPException(400, "问题不能为空")`，经全局处理器变成 `{code, message, data}`；写成 Pydantic 约束则返回 FastAPI 默认的 422 `{"detail": [...]}`，和其他接口对不上；
 - `KbAskResponse{answer, sources}`：`sources` 是去重后的出处标签，例如 `游戏资料.md（四、第五人格）`。
@@ -2019,19 +2020,22 @@ def get_embeddings() -> OpenAIEmbeddings:
 - 阈值只对 cosine 集合生效：l2 距离换算不成相似度，在旧的 L2 集合上过滤会误伤。集合不是 cosine 时，首次使用会打一条告警；
 - 每次检索都在日志里打印各片段的相似度（`资料检索 category=… question=… scores=[…]`），阈值就靠它来校准。
 - 检索有总时长上限 `KB_SEARCH_TIMEOUT`（默认 60 秒）：到点后不再等待线程，按检索失败返回，不让一次挂起的检索一直占着线程池。
+- **启用资料过滤与优先级加权**（冲突治理）：问答先从数据库取该分类启用中的资料构造 `DocSignal(doc_id, priority, uploaded_at)` 传给 `search_docs`，`doc_signals` 为空时直接返回空、不查向量库；Chroma 过滤条件用 `{"$and": [{"category": {"$eq": category}}, {"doc_id": {"$in": active_ids}}]}`（无 category 时只留 `doc_id $in`）。原始相似度仍按 `KB_MIN_SIMILARITY` 过滤，排序分改为 `rank_score = relevance + KB_PRIORITY_BONUS * priority`（默认 0.1，配 rerank 时 relevance 用 rerank 分数，否则用 cosine 相似度）。优先级/上传时间只存 DB，不写进向量片段 metadata，改治理字段无需重新入库；
 
 ### 6. Router 层思路
 
-两个 router，6 个接口。权限码在 `utils/permissions.py`：
+三个 router，8 个接口。权限码在 `utils/permissions.py`：
 
 | 方法 | 路径 | 鉴权 | 功能 |
 |------|------|------|------|
-| GET | `/api/documents` | 分类读权限 | 资料列表（可按分类筛选），带入库状态；未指定分类时只返回有权限看的分类 |
+| GET | `/api/documents` | 分类读权限 | 资料列表（可按分类筛选），带入库状态与治理字段；未指定分类时只返回有权限看的分类 |
 | POST | `/api/documents` | `kb:manage` + 分类读权限 | 批量上传（单次最多 20 个）：同步保存并校验，向量入库转后台 |
+| PATCH | `/api/documents/{doc_id}` | `kb:manage` + 分类读权限 | 更新 `is_active` / `priority` / `superseded_by`；作废时自动把涉及该资料的待处理冲突标记为已处理 |
 | GET | `/api/documents/{doc_id}/preview` | 分类读权限 | 预览提取出的文本（最多 2 万字） |
-| POST | `/api/documents/{doc_id}/reingest` | `kb:manage` + 分类读权限 | 重新入库（后台执行） |
+| POST | `/api/documents/{doc_id}/reingest` | `kb:manage` + 分类读权限 | 重新入库（后台执行，成功后触发冲突检测） |
 | DELETE | `/api/documents/{doc_id}` | `kb:manage` + 分类读权限 | 删除记录、向量片段和原文件 |
-| POST | `/api/kb/ask` | 分类读权限；同一 IP 每分钟 20 次 | 按分类检索片段并作答 |
+| POST | `/api/kb/ask`、`/api/kb/ask/stream` | 分类读权限；同一 IP 每分钟 20 次 | 按分类检索启用资料并作答（`/ask/stream` 以 SSE 逐 token 返回 `sources` / `delta` / `done` / `error`） |
+| GET / POST | `/api/kb-conflicts`、`/api/kb-conflicts/{id}/resolve` | `kb:manage` | 冲突记录查询（按 `status` / `doc_id` 过滤）与标记已处理 |
 
 游戏资料的读权限是 `kb:read`，陪玩师资料是 `kb:read:companion`（`check_kb_category` 按分类检查）。
 
@@ -2094,7 +2098,8 @@ async def _index_document(doc_id: int, version: int, chunks: Optional[List[Docum
 - **重新入库不先删旧片段**：接口只把记录标记为"入库中"并立即返回，后台写的是新版本，写完再清理旧版本。入库期间和重新入库失败后，旧片段都仍可检索；
 - **删除可以在入库过程中进行**：先删向量、再删记录、最后删文件；后台任务结束时发现记录不在了会自己收尾；
 - **启动续跑**：`main.py` 的 `lifespan` 调用 `recover_interrupted_documents()`。开发时 `--reload` 存盘即重启、发版也会重启，正在进行的入库任务随进程消失。入库是幂等的，所以启动时直接重新排队（换一个新版本号）；只有自动重试超过 `KB_MAX_AUTO_RESUME_ATTEMPTS`（默认 3）次的才标记为"入库中断，请重新入库"，上限是为了防止某份资料每次启动都把进程打崩。恢复失败只记日志，不影响服务启动；
-- **问答（`routers/kbAsk.py`）**：限流（同一 IP 每分钟 20 次，复用 `utils/rate_limit.py`）→ 校验问题（非空、不超过 500 字、分类合法且有该分类的读权限、已配置模型密钥）→ `search_docs` 检索 → 检索本身出错时如实返回 500，不让模型在没有资料的情况下凭空作答 → 没有片段则直接回复"资料库中暂未检索到与问题相关的内容，请先上传相关资料。"（不调模型）→ 有片段则把每段连同出处拼进提示词 → `ChatOpenAI.ainvoke`（`temperature=0.3`，客户端同样进程内复用）。提示词要求模型"按片段开头标注的出处"引用，`sources` 按片段出现顺序去重后返回。
+- **问答（`routers/kbAsk.py`）**：限流（同一 IP 每分钟 20 次，复用 `utils/rate_limit.py`）→ 校验问题（非空、不超过 500 字、分类合法且有该分类的读权限、已配置模型密钥）→ 从 DB 取启用资料构造 `doc_signals` → `search_docs` 检索 → 检索本身出错时如实返回 500，不让模型在没有资料的情况下凭空作答 → 没有片段则直接回复"资料库中暂未检索到与问题相关的内容，请先上传相关资料。"（不调模型）→ 有片段则把每段连同出处、上传时间、管理员设定的优先级拼进提示词 → `ChatOpenAI.ainvoke`（`temperature=0.3`，客户端同样进程内复用）。提示词要求模型"按优先级高 > 上传时间晚"裁决冲突，无法裁决时如实并列分歧并标注出处、不擅自调和；`sources` 按片段出现顺序去重后返回。`/api/kb/ask/stream` 复用同一套检索与提示词，用 `ChatOpenAI.astream` 逐 token 推 SSE，前端 `pages/knowledgeBase` 按 `delta` 追加渲染；
+- **入库后冲突检测（best-effort）**：`_index_document` 在 `finish_ingest` + commit 成功后调用 `_check_conflicts_after_ingest`（独立会话、限时 `KB_CONFLICT_CHECK_TIMEOUT`、异常只记日志），由 `services/kb_conflict_service.py` 做高相似片段配对（`KB_CONFLICT_SIMILARITY` 默认 0.8，去重后最多 `KB_CONFLICT_MAX_PAIRS` 默认 20 对）并调 `temperature=0` 的模型判定 JSON，确认冲突的写入 `kb_conflicts`（软删除表，无外键）。受 `KB_CONFLICT_CHECK`（默认 1，未配 LLM 密钥自动跳过）控制，检测失败不影响入库与 `ingest_status`；管理员用 `GET /api/kb-conflicts` 查看、用 `POST /{id}/resolve` 或作废资料处理。
 
 ### 7. 前端思路（`frontend/src/pages/knowledgeBase/index.tsx`）
 
@@ -2138,11 +2143,11 @@ POST /api/documents（multipart：files + category）
 ```
 POST /api/kb/ask
 → 限流（同一 IP 每分钟 20 次）→ get_current_user
-→ router：问题非空 / 不超过 500 字 / 分类合法且有读权限 → 已配置 LLM_API_KEY
-→ search_docs（线程池，限时 KB_SEARCH_TIMEOUT）：Embedding 问题 → Chroma 查询（按 category 过滤，取 KB_TOP_K 个）→ 相似度阈值
+→ router：问题非空 / 不超过 500 字 / 分类合法且有读权限 → 已配置 LLM_API_KEY → 从 DB 取启用资料构造 doc_signals
+→ search_docs（线程池，限时 KB_SEARCH_TIMEOUT）：Embedding 问题 → Chroma 查询（按 category + 启用 doc_id 过滤，取 KB_TOP_K 个）→ 相似度阈值 → 按 rank_score = relevance + KB_PRIORITY_BONUS * priority 排序
    （检索本身出错 → 500，不让模型在没有资料时作答）
 → 无片段：直接返回固定文案“资料库中暂未检索到相关内容”，不调用模型
-→ 有片段：_build_context（每段带出处）→ ChatOpenAI.ainvoke
+→ 有片段：_build_context（每段带出处、上传时间与优先级）→ ChatOpenAI.ainvoke（冲突裁决 / 如实并列分歧）
 → KbAskResponse(answer, sources) → success_response
 ```
 

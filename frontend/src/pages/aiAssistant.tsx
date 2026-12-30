@@ -2,10 +2,18 @@ import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
 import type { UIMessage } from "ai";
-import { Button, Input, Typography } from "antd";
+import { Button, Input, Popconfirm, Typography, message } from "antd";
 import Header from "@/components/Header";
 import Footer from "@/components/Footer";
 import { getAccessToken } from "@/utils/auth";
+import {
+  ChatConversationItem,
+  clearConversations,
+  createConversation,
+  deleteConversation,
+  getConversationMessages,
+  getConversations,
+} from "@/api/chat";
 import "./aiAssistant.scss";
 
 const { Text } = Typography;
@@ -77,24 +85,63 @@ const MessageItem = memo(function MessageItem({
 });
 
 const AiAssistant = () => {
-  const { messages, sendMessage, status, error } = useChat({
+  const [conversations, setConversations] = useState<ChatConversationItem[]>(
+    []
+  );
+  const [currentId, setCurrentId] = useState<number | null>(null);
+  const [input, setInput] = useState("");
+  const [loadingList, setLoadingList] = useState(false);
+  const conversationIdRef = useRef<number | null>(null);
+  const messagesRef = useRef<HTMLDivElement>(null);
+  const bottomRef = useRef<HTMLDivElement>(null);
+  // 用户是否停留在底部：贴底时新内容自动滚动，上翻查看历史时不打扰
+  const pinnedRef = useRef(true);
+
+  const { messages, sendMessage, setMessages, status, error } = useChat({
     // 后端流式接口（data stream protocol），经 rsbuild 代理转发；
-    // headers 用函数形式，每次请求读取最新的 accessToken
+    // headers 用函数形式，每次请求读取最新的 accessToken；
+    // prepareSendMessagesRequest 每次发送时携带当前会话 id（新会话为 null）
     transport: new DefaultChatTransport({
       api: "/api/ai/chat",
       headers: (): Record<string, string> => {
         const token = getAccessToken();
         return token ? { Authorization: `Bearer ${token}` } : {};
       },
+      prepareSendMessagesRequest: ({ messages: msgs }) => ({
+        body: {
+          messages: msgs.map((m) => ({ role: m.role, parts: m.parts })),
+          conversation_id: conversationIdRef.current,
+        },
+      }),
     }),
   });
-  const [input, setInput] = useState("");
-  const messagesRef = useRef<HTMLDivElement>(null);
-  const bottomRef = useRef<HTMLDivElement>(null);
-  // 用户是否停留在底部：贴底时新内容自动滚动，上翻查看历史时不打扰
-  const pinnedRef = useRef(true);
 
   const isLoading = status === "submitted" || status === "streaming";
+
+  // 会话列表：仅拉一次，之后在轮次结束/删除/清空时刷新
+  const loadConversations = useCallback(async () => {
+    setLoadingList(true);
+    try {
+      const res = await getConversations();
+      setConversations(res.data?.items ?? []);
+    } catch {
+      // 未登录或网络失败时静默，不影响聊天本身
+    } finally {
+      setLoadingList(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadConversations();
+  }, [loadConversations]);
+
+  // 一轮流式结束后刷新列表（标题、最近活动时间会变化）
+  useEffect(() => {
+    if (status === "ready" || status === "error") {
+      loadConversations();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status]);
 
   const handleScroll = useCallback(() => {
     const el = messagesRef.current;
@@ -109,18 +156,137 @@ const AiAssistant = () => {
     }
   }, [messages]);
 
-  const handleSend = () => {
+  // 切换会话：拉取历史消息并回填到 useChat
+  const handleSelectConversation = async (id: number) => {
+    if (isLoading || id === conversationIdRef.current) return;
+    try {
+      const res = await getConversationMessages(id);
+      const history: UIMessage[] = (res.data?.items ?? []).map((m) => ({
+        id: `db-${m.id}`,
+        role: m.role,
+        parts: [{ type: "text" as const, text: m.content ?? "" }],
+      }));
+      setMessages(history);
+      conversationIdRef.current = id;
+      setCurrentId(id);
+      pinnedRef.current = true;
+    } catch {
+      message.error("加载会话记录失败");
+    }
+  };
+
+  // 新建会话：清空当前消息区，下一轮发送时再落库创建
+  const handleNewConversation = () => {
+    if (isLoading) return;
+    conversationIdRef.current = null;
+    setCurrentId(null);
+    setMessages([]);
+    setInput("");
+  };
+
+  // 删除单个会话；删除的是当前会话时切回新建状态
+  const handleDeleteConversation = async (id: number) => {
+    try {
+      await deleteConversation(id);
+      if (conversationIdRef.current === id) {
+        conversationIdRef.current = null;
+        setCurrentId(null);
+        setMessages([]);
+      }
+      await loadConversations();
+    } catch {
+      message.error("删除会话失败");
+    }
+  };
+
+  // 清空全部会话记录
+  const handleClearConversations = async () => {
+    try {
+      await clearConversations();
+      conversationIdRef.current = null;
+      setCurrentId(null);
+      setMessages([]);
+      await loadConversations();
+      message.success("会话记录已清空");
+    } catch {
+      message.error("清空会话记录失败");
+    }
+  };
+
+  const handleSend = async () => {
     const text = input.trim();
     if (!text || isLoading) return;
     setInput("");
     pinnedRef.current = true;
-    sendMessage({ text });
+    try {
+      // 首条消息时先创建会话，标题取首句前 20 字
+      if (conversationIdRef.current === null) {
+        const res = await createConversation(text.slice(0, 20));
+        conversationIdRef.current = res.data.id;
+        setCurrentId(res.data.id);
+        await loadConversations();
+      }
+      sendMessage({ text });
+    } catch {
+      message.error("会话创建失败，请重试");
+    }
   };
+
+  const renderConversations = () => (
+    <div className="ai-assistant__list">
+      {conversations.map((c) => (
+        <div
+          key={c.id}
+          className={`ai-assistant__list-item${c.id === currentId ? " ai-assistant__list-item--active" : ""}`}
+          onClick={() => handleSelectConversation(c.id)}
+        >
+          <span className="ai-assistant__list-title">{c.title}</span>
+          <Popconfirm
+            title="删除该会话？"
+            onConfirm={(e) => {
+              e?.stopPropagation();
+              handleDeleteConversation(c.id);
+            }}
+            onCancel={(e) => e?.stopPropagation()}
+          >
+            <Button
+              type="text"
+              size="small"
+              className="ai-assistant__list-delete"
+              onClick={(e) => e.stopPropagation()}
+            >
+              ✕
+            </Button>
+          </Popconfirm>
+        </div>
+      ))}
+      {conversations.length === 0 && !loadingList && (
+        <div className="ai-assistant__list-empty">暂无历史会话</div>
+      )}
+    </div>
+  );
 
   return (
     <div className="ai-assistant">
       <Header />
       <main className="ai-assistant__main">
+        <aside className="ai-assistant__sidebar">
+          <Button type="primary" block onClick={handleNewConversation}>
+            新建会话
+          </Button>
+          {renderConversations()}
+          <Popconfirm
+            title="确定清空全部会话记录？"
+            onConfirm={handleClearConversations}
+            okText="清空"
+            cancelText="取消"
+          >
+            <Button danger block disabled={conversations.length === 0}>
+              清空会话记录
+            </Button>
+          </Popconfirm>
+        </aside>
+
         <div className="ai-assistant__panel">
           <div className="ai-assistant__header">
             <h2>AI 助手</h2>
@@ -162,11 +328,15 @@ const AiAssistant = () => {
             <Input
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              onPressEnter={handleSend}
+              onPressEnter={() => handleSend()}
               placeholder="输入你的问题，Enter 发送"
               disabled={isLoading}
             />
-            <Button type="primary" onClick={handleSend} loading={isLoading}>
+            <Button
+              type="primary"
+              onClick={() => handleSend()}
+              loading={isLoading}
+            >
               发送
             </Button>
           </div>

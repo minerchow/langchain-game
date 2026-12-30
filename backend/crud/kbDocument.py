@@ -4,6 +4,7 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.kbDocument import KbDocument
+from schemas.kbDocument import KbDocumentUpdate
 
 # 入库任务随进程中断、且自动重试次数已用完时写入的失败原因，提示管理员重新入库
 INGEST_INTERRUPTED = "入库中断，请重新入库"
@@ -18,6 +19,24 @@ async def list_kb_documents(
         stmt = stmt.where(KbDocument.category == category)
     result = await db.scalars(stmt)
     return list(result.all())
+
+
+async def list_active_kb_documents(
+    db: AsyncSession, category: Optional[str] = None
+) -> List[KbDocument]:
+    """按 ID 倒序返回启用中的资料记录，供检索与冲突检测构造向量过滤条件。"""
+    return [doc for doc in await list_kb_documents(db, category) if doc.is_active]
+
+
+async def update_kb_document(
+    db: AsyncSession, doc: KbDocument, data: KbDocumentUpdate
+) -> KbDocument:
+    """局部更新资料的治理字段（is_active / priority / superseded_by）。"""
+    for field, value in data.model_dump(exclude_unset=True).items():
+        setattr(doc, field, value)
+    await db.flush()
+    await db.refresh(doc)
+    return doc
 
 
 async def get_kb_document_by_id(db: AsyncSession, doc_id: int) -> Optional[KbDocument]:
